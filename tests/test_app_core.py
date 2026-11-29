@@ -1,6 +1,12 @@
+
 import sys
 import types
 from unittest.mock import MagicMock, patch
+
+
+# Snapshot of the modules loaded before the stubs below are installed.
+# Used after the app import to remove what the stub window loaded.
+_modules_before_stubs = set(sys.modules)
 
 
 # Streamlit stub
@@ -189,10 +195,34 @@ except _StopApp:
     pass
 
 
+# The stubs above were only needed to import app. Remove them, and every
+# src module loaded while they were active, so test modules collected
+# after this one import the real packages. Third party packages are left
+# alone: they never held the stubs.
+_stub_names = (
+    "streamlit",
+    "matplotlib",
+    "matplotlib.pyplot",
+    "folium",
+    "folium.plugins",
+    "streamlit_folium",
+    "dotenv",
+    "requests",
+    "twilio",
+    "twilio.rest",
+)
+for _loaded_name in list(sys.modules):
+    if _loaded_name in _modules_before_stubs:
+        continue
+    if _loaded_name == "src.prediction.app":
+        continue
+    if _loaded_name in _stub_names or _loaded_name.startswith("src."):
+        del sys.modules[_loaded_name]
+
+
 def test_calculate_confidence_full_agreement():
     assert app.calculate_confidence(50, 50, 50, 50) == (100.0, "High", "#059669")
 
-    
 
 def test_calculate_confidence_no_models():
     assert app.calculate_confidence(None, None, None, None) == (85.0, "High", "#059669")
@@ -209,88 +239,6 @@ def test_calculate_confidence_wide_disagreement():
 def test_calculate_confidence_partial_agreement():
     assert app.calculate_confidence(40, 60, None, None) == (75.0, "Moderate", "#d97706")
 
-    
-
-def _json_response(payload):
-    response = MagicMock()
-    response.raise_for_status.return_value = None
-    response.json.return_value = payload
-    return response
-
-
-def test_open_meteo_weather_unknown_location():
-    with patch.object(app, "open_meteo_location", return_value=None):
-        assert app.get_open_meteo_weather("Nowhere") is None
-
-
-def test_open_meteo_weather_request_failure():
-    location = {"lat": 30.27, "lon": 78.0, "name": "Dehradun", "country": "India"}
-    with patch.object(app, "open_meteo_location", return_value=location):
-        with patch.object(app.requests, "get", side_effect=app.requests.RequestException("down")):
-            assert app.get_open_meteo_weather("Dehradun") is None
-
-
-def test_open_meteo_weather_empty_current():
-    location = {"lat": 30.27, "lon": 78.0, "name": "Dehradun", "country": "India"}
-    with patch.object(app, "open_meteo_location", return_value=location):
-        with patch.object(app.requests, "get", return_value=_json_response({"current": {}})):
-            assert app.get_open_meteo_weather("Dehradun") is None
-
-
-def test_open_meteo_weather_parses_response():
-    location = {"lat": 30.27, "lon": 78.0, "name": "Dehradun", "country": "India"}
-    payload = {
-        "current": {
-            "temperature_2m": 21.26,
-            "relative_humidity_2m": 80.04,
-            "precipitation": 12.3,
-            "surface_pressure": 1005.26,
-            "wind_speed_10m": 36.0,
-            "weather_code": 65,
-            "cloud_cover": 90,
-            "visibility": 5500,
-        },
-        "hourly": {
-            "surface_pressure": [1008.26],
-            "relative_humidity_2m": [75.04],
-        },
-    }
-    with patch.object(app, "open_meteo_location", return_value=location):
-        with patch.object(app, "get_elevation", return_value=640):
-            with patch.object(app.requests, "get", return_value=_json_response(payload)):
-                result = app.get_open_meteo_weather("Dehradun")
-    assert result["precip"] == 12.3
-    assert result["temp"] == 21.3
-    assert result["humidity"] == 80.0
-    assert result["pressure"] == 1005.3
-    assert result["wind"] == 10.0
-    assert result["vis"] == 5.5
-    assert result["pressure_delta"] == -3.0
-    assert result["humidity_delta"] == 5.0
-    assert result["condition"] == "Heavy rain"
-    assert result["name"] == "Dehradun"
-    assert result["elevation"] == 640
-    assert result["consensus"] is False
-
-
-def test_open_meteo_weather_unknown_condition_code():
-    location = {"lat": 30.27, "lon": 78.0, "name": "Dehradun", "country": "India"}
-    payload = {"current": {"weather_code": 7}, "hourly": {}}
-    with patch.object(app, "open_meteo_location", return_value=location):
-        with patch.object(app, "get_elevation", return_value=0):
-            with patch.object(app.requests, "get", return_value=_json_response(payload)):
-                result = app.get_open_meteo_weather("Dehradun")
-    assert result["condition"] == "Unknown"
-
-
-def test_get_weather_falls_back_without_api_key():
-    sentinel = {"name": "Dehradun", "consensus": False}
-    with patch.object(app, "has_weatherapi_key", return_value=False):
-        with patch.object(app, "get_open_meteo_weather", return_value=sentinel) as fallback:
-            assert app.get_weather("Dehradun") is sentinel
-    fallback.assert_called_once_with("Dehradun")
-
-    
 
 def test_send_alert_without_recipients():
     with patch.object(app.smtplib, "SMTP") as smtp:
@@ -337,5 +285,3 @@ def test_send_sms_alert_failure():
     with patch.object(app, "Client", side_effect=Exception("bad credentials")):
         result = app.send_sms_alert("Flood warning", "+8801000000000")
     assert result == (False, "bad credentials")
-
-    

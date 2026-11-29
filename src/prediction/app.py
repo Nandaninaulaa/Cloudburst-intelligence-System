@@ -1,4 +1,5 @@
 from src.prediction.risk_utils import RISK_THRESHOLDS, risk_label
+from src.prediction.weather_api import request_current_weather, request_forecast
 from src.prediction.advisory_cooldown import (
     DEFAULT_COOLDOWN_MINUTES,
     AdvisoryCooldownService,
@@ -389,11 +390,8 @@ def get_weather(city):
         return get_open_meteo_weather(city)
     try:
         # 1. Primary Fetch (WeatherAPI + Spatial Coordinates)
-        r1 = requests.get(
-            f"http://api.weatherapi.com/v1/current.json?key={WEATHER_API_KEY}&q={city}",
-            timeout=8
-        )
-        if r1.status_code != 200:
+        r1 = request_current_weather(city, WEATHER_API_KEY)
+        if r1 is None or r1.status_code != 200:
             return None
             
         d1 = r1.json()
@@ -482,8 +480,8 @@ def get_weather(city):
             "consensus": consensus_active
         }
 
-    except Exception as e:
-        print("Primary Weather API Error:", e)
+    except Exception:
+        print("Primary Weather API request failed.")
         return None
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -509,10 +507,8 @@ def get_forecast(city):
             return []
 
     try:
-        r = requests.get(
-            f"http://api.weatherapi.com/v1/forecast.json?key={WEATHER_API_KEY}&q={city}&days=3",
-            timeout=8)
-        if r.status_code != 200: return []
+        r = request_forecast(city, WEATHER_API_KEY)
+        if r is None or r.status_code != 200: return []
         hours = []
         for day in r.json().get("forecast",{}).get("forecastday",[]):
             for h in day.get("hour",[]):

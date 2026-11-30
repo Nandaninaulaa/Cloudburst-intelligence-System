@@ -17,6 +17,7 @@ from src.prediction.advisory_cooldown import (
     cooldown_message,
     load_cooldown_minutes,
 )
+from src.prediction.weather_cache import RefreshState, clear_weather_cache
 import streamlit as st
 import numpy as np
 import pandas as pd
@@ -343,9 +344,7 @@ def get_weather(city):
 @st.cache_data(ttl=300, show_spinner=False)
 def get_forecast(city):
     """Hourly forecast rows ({"time", "precip", "humidity"}); [] if unavailable."""
-    return weather_service.forecast(city)
-
-# ═══════════════════════════════════════════════════════════
+    return weather_service.forecast(city)# ═══════════════════════════════════════════════════════════
 # REUSABLE PREDICTION ENGINE
 # ═══════════════════════════════════════════════════════════
 def predict_for_watchlist(name, lat, lon, now_dt):
@@ -644,6 +643,15 @@ with st.sidebar:
         # Dynamically strip spaces if user enters coordinates (e.g., "30.31, 78.03") to ensure URL safety
         city = city_raw.replace(" ", "") if "," in city_raw else city_raw.strip()
         auto_refresh = st.checkbox("Auto-refresh (60s)", value=False)
+        # ── Manual refresh (issue #18) ─────────────────────────────────────
+        if city.strip():
+            if st.button("🔄 Refresh weather now", help="Clears weather and forecast cache for the current location; model artifacts are not reloaded."):
+                clear_weather_cache(get_weather, get_forecast)
+                # Reset session-state refresh tracker so the fetch re-runs below
+                if "weather_refresh" in st.session_state:
+                    del st.session_state["weather_refresh"]
+                st.rerun()
+        # ──────────────────────────────────────────────────────────────────
         scenario_key = list(SCENARIOS.keys())[0]
     else:
         slabel("Scenario")
@@ -815,7 +823,20 @@ if "Live" in mode:
     # ✅ FIXED STRING
     location_name = f"{wx['name']}, {wx['country']}"
     is_live = True
-    
+
+    # ── Last-updated indicator (issue #18) ────────────────────────────────
+    if "weather_refresh" not in st.session_state or not st.session_state["weather_refresh"].matches_city(city):
+        st.session_state["weather_refresh"] = RefreshState()
+    _rstate = st.session_state["weather_refresh"]
+    _rstate.record_success(city)
+    st.sidebar.markdown(
+        "<div style='font-size:0.68rem; color:#64748b; margin-top:6px; padding:5px 8px;"
+        "background:#f8fafc; border-radius:5px; border:1px solid #e2e8f0;'>"
+        f"⏱ Last fetched: <b>{_rstate.last_updated_label()}</b></div>",
+        unsafe_allow_html=True,
+    )
+    # ─────────────────────────────────────────────────────────────────────
+
     if wx.get("consensus"):
         st.sidebar.markdown(f"<div style='padding:8px; margin-top:10px; border-radius:6px; background:#eff6ff; border:1px solid #bfdbfe; font-size:0.7rem; color:#1e40af;'><b>🌐 Active: 80/20 Weighted Consensus</b><br>Algorithm weighting Open-Meteo (80%) and WeatherAPI (20%) to mitigate topographic errors.</div>", unsafe_allow_html=True)
 else:

@@ -1,4 +1,9 @@
 from src.prediction.risk_utils import RISK_THRESHOLDS, risk_label
+from src.prediction.map_legend import (
+    HEAT_LAYER_NOTE,
+    HISTORICAL_MARKER_COLOR,
+    render_map_legend_html,
+)
 from src.prediction.feature_contract import (
     TABULAR_V1,
     FeatureContractError,
@@ -1428,12 +1433,13 @@ with tab2:
                 folium.CircleMarker(
                     location=[row['Latitude'], row['Longitude']],
                     radius=4,
-                    color="#dc2626",
+                    color="#312e81",
                     fill=True,
-                    fill_color="#dc2626",
-                    fill_opacity=0.6,
+                    fill_color=HISTORICAL_MARKER_COLOR,
+                    fill_opacity=0.75,
                     weight=1,
-                    popup=folium.Popup(popup_html, max_width=200)
+                    popup=folium.Popup(popup_html, max_width=200),
+                    tooltip=f"Historical event ({row.get('Date', 'N/A')})",
                 ).add_to(m)
 
     folium.Circle([wx["lat"],wx["lon"]], radius=12000, color=mc,
@@ -1455,19 +1461,15 @@ with tab2:
                         popup=folium.Popup(popup, max_width=220),
                         tooltip=f"{location_name} — model risk index {probability:.0f}/100").add_to(m)
 
-    m.get_root().html.add_child(folium.Element(f"""
-    <div style="position:fixed;bottom:20px;right:20px;z-index:9999;
-                background:#fff;border:1px solid #e2e8f0;border-radius:10px;
-                padding:10px 14px;font-family:sans-serif;font-size:12px;
-                box-shadow:0 2px 8px rgba(0,0,0,0.1);">
-        <b>Risk Level</b><br>
-        <span style="color:#059669;">●</span> Safe (&lt;50%)<br>
-        <span style="color:#d97706;">●</span> Monitor (50–75%)<br>
-        <span style="color:#dc2626;">●</span> Danger (&gt;75%)
-    </div>
-    """))
+    m.get_root().html.add_child(folium.Element(
+        render_map_legend_html(
+            RISK_THRESHOLDS,
+            show_historical=bool(show_events and not hist_df.empty),
+        )
+    ))
 
     st_folium(m, width=None, height=460)
+    st.caption(f"ℹ️ {HEAT_LAYER_NOTE}")
     st.markdown(f"""
     <div style="text-align:center;margin-top:0.5rem;">
         <span style="background:#f1f5f9;border:1px solid #e2e8f0;border-radius:99px;

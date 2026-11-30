@@ -1,4 +1,5 @@
 from src.prediction.risk_utils import RISK_THRESHOLDS, risk_label
+from src.prediction.model_manifest import ManifestValidationError, validate_manifest
 from src.prediction.feature_contract import (
     TABULAR_V1,
     FeatureContractError,
@@ -211,6 +212,25 @@ def load_models(cache_buster=3):
     # original adjacent-file lookup for development checkouts.
     project_model_dir = BASE_DIR.parent.parent / "model"
     model_dir = project_model_dir if project_model_dir.exists() else BASE_DIR
+
+    manifest_path = model_dir / "manifest.json"
+    manifest_report = None
+    if manifest_path.exists():
+        manifest_report = validate_manifest(manifest_path, model_dir=model_dir)
+        for _res in manifest_report.results.values():
+            if _res.status != "ok":
+                print(f"[model manifest] {_res.artifact_id} ({_res.status}): {_res.detail}")
+        if manifest_report.has_required_failures:
+            _rf_res = manifest_report.results.get("rf")
+            raise ManifestValidationError(
+                _rf_res.detail if _rf_res else "Required model artifact failed manifest validation."
+            )
+    else:
+        print("[model manifest] No manifest.json found; falling back to legacy filename discovery.")
+
+    def _allowed(artifact_id: str) -> bool:
+        return manifest_report is None or manifest_report.is_usable(artifact_id)
+
     rf_path = model_dir / "rf_cloudburst_model.pkl"
     print(f"\n[DEBUG] Loading RF Model From: {rf_path}")
     rf_model = joblib.load(rf_path)
@@ -218,7 +238,7 @@ def load_models(cache_buster=3):
     
     # Check if XGBoost is available
     xgb_path = model_dir / "xgb_cloudburst_model.pkl"
-    if xgb_path.exists():
+    if _allowed("xgb") and xgb_path.exists():
         try:
             xgb_model = joblib.load(xgb_path)
         except Exception as e:
@@ -229,7 +249,7 @@ def load_models(cache_buster=3):
         
     # Check if Stacking Model is available
     stacking_path = model_dir / "stacking_cloudburst_model.pkl"
-    if stacking_path.exists():
+    if _allowed("stacking") and stacking_path.exists():
         try:
             stacking_model = joblib.load(stacking_path)
         except Exception as e:
@@ -242,7 +262,7 @@ def load_models(cache_buster=3):
     lstm_path = model_dir / "cloudburst_lstm_model.keras"
     scaler_path = model_dir / "lstm_scaler.pkl"
     
-    if lstm_path.exists():
+    if _allowed("lstm") and _allowed("lstm_scaler") and lstm_path.exists() and scaler_path.exists():
         try:
             from tensorflow.keras.models import load_model
             import tensorflow as tf

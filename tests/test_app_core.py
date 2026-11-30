@@ -1,4 +1,3 @@
-
 import sys
 import types
 from unittest.mock import MagicMock, patch
@@ -154,21 +153,15 @@ dotenv.load_dotenv = _noop
 sys.modules["dotenv"] = dotenv
 
 
-# Requests stub
-requests = types.ModuleType("requests")
+# Network guard: keep the real ``requests`` module (other test modules rely on
+# its exception classes, e.g. ``requests.Timeout``) and only make ``get`` fail,
+# so importing the app never reaches the network. Stopped in teardown_module.
+import requests
 
-
-class RequestException(Exception):
-    pass
-
-
-def _requests_get(*args, **kwargs):
-    raise RequestException()
-
-
-requests.RequestException = RequestException
-requests.get = _requests_get
-sys.modules["requests"] = requests
+requests_get_patcher = patch.object(
+    requests, "get", side_effect=requests.RequestException("network disabled in tests")
+)
+requests_get_patcher.start()
 
 
 # Twilio stubs
@@ -194,7 +187,6 @@ try:
 except _StopApp:
     pass
 
-
 # The stubs above were only needed to import app. Remove them, and every
 # src module loaded while they were active, so test modules collected
 # after this one import the real packages. Third party packages are left
@@ -207,7 +199,6 @@ _stub_names = (
     "folium.plugins",
     "streamlit_folium",
     "dotenv",
-    "requests",
     "twilio",
     "twilio.rest",
 )
@@ -220,9 +211,17 @@ for _loaded_name in list(sys.modules):
         del sys.modules[_loaded_name]
 
 
+
+def teardown_module(module):
+    """Undo the module-level patches so they do not leak into other test files."""
+    requests_get_patcher.stop()
+    joblib_load_patcher.stop()
+
+
 def test_calculate_confidence_full_agreement():
     assert app.calculate_confidence(50, 50, 50, 50) == (100.0, "High", "#059669")
 
+    
 
 def test_calculate_confidence_no_models():
     assert app.calculate_confidence(None, None, None, None) == (85.0, "High", "#059669")
@@ -238,6 +237,114 @@ def test_calculate_confidence_wide_disagreement():
 
 def test_calculate_confidence_partial_agreement():
     assert app.calculate_confidence(40, 60, None, None) == (75.0, "Moderate", "#d97706")
+
+    
+
+# Weather fetching goes through ``app.weather_service`` (src/weather). These
+# tests drive the real Open-Meteo adapter with a fake HTTP client, so they
+# exercise the same parsing the dashboard uses without touching the network.
+from src.weather import WeatherService
+from src.weather.open_meteo import ELEVATION_URL, FORECAST_URL, GEOCODING_URL, OpenMeteoProvider
+
+_DEHRADUN = {"latitude": 30.27, "longitude": 78.0, "name": "Dehradun", "country": "India"}
+
+
+class _FakeResponse:
+    def __init__(self, payload, status_code=200):
+        self.status_code = status_code
+        self._payload = payload
+
+    def json(self):
+        return self._payload
+
+
+class _RouteHttp:
+    """Answers by URL; a route value is a payload dict or an exception to raise."""
+
+    def __init__(self, routes):
+        self.routes = routes
+
+    def get(self, url, params=None, timeout=None):
+        answer = self.routes[url]
+        if isinstance(answer, Exception):
+            raise answer
+        return _FakeResponse(answer)
+
+
+def _open_meteo_service(forecast, geocoding=None, elevation=640):
+    routes = {
+        GEOCODING_URL: geocoding if geocoding is not None else {"results": [_DEHRADUN]},
+        FORECAST_URL: forecast,
+        ELEVATION_URL: {"elevation": [elevation]},
+    }
+    return WeatherService(OpenMeteoProvider(http=_RouteHttp(routes)), log=lambda *_: None)
+
+
+def test_open_meteo_weather_unknown_location():
+    service = _open_meteo_service({"current": {}}, geocoding={"results": []})
+    with patch.object(app, "weather_service", service):
+        assert app.get_weather("Nowhere") is None
+
+
+def test_open_meteo_weather_request_failure():
+    service = _open_meteo_service(requests.RequestException("down"))
+    with patch.object(app, "weather_service", service):
+        assert app.get_weather("Dehradun") is None
+
+
+def test_open_meteo_weather_empty_current():
+    service = _open_meteo_service({"current": {}})
+    with patch.object(app, "weather_service", service):
+        assert app.get_weather("Dehradun") is None
+
+
+def test_open_meteo_weather_parses_response():
+    payload = {
+        "current": {
+            "temperature_2m": 21.26,
+            "relative_humidity_2m": 80.04,
+            "precipitation": 12.3,
+            "surface_pressure": 1005.26,
+            "wind_speed_10m": 36.0,
+            "weather_code": 65,
+            "cloud_cover": 90,
+            "visibility": 5500,
+        },
+        "hourly": {
+            "surface_pressure": [1008.26],
+            "relative_humidity_2m": [75.04],
+        },
+    }
+    with patch.object(app, "weather_service", _open_meteo_service(payload)):
+        result = app.get_weather("Dehradun")
+    assert result["precip"] == 12.3
+    assert result["temp"] == 21.3
+    assert result["humidity"] == 80.0
+    assert result["pressure"] == 1005.3
+    assert result["wind"] == 10.0
+    assert result["vis"] == 5.5
+    assert result["pressure_delta"] == -3.0
+    assert result["humidity_delta"] == 5.0
+    assert result["condition"] == "Heavy rain"
+    assert result["name"] == "Dehradun"
+    assert result["elevation"] == 640
+    assert result["consensus"] is False
+
+
+def test_open_meteo_weather_unknown_condition_code():
+    payload = {"current": {"weather_code": 7}, "hourly": {}}
+    with patch.object(app, "weather_service", _open_meteo_service(payload, elevation=0)):
+        result = app.get_weather("Dehradun")
+    assert result["condition"] == "Unknown"
+
+
+def test_get_weather_delegates_to_weather_service():
+    sentinel = {"name": "Dehradun", "consensus": False}
+    service = MagicMock()
+    service.current_weather.return_value = sentinel
+    with patch.object(app, "weather_service", service):
+        assert app.get_weather("Dehradun") is sentinel
+    service.current_weather.assert_called_once_with("Dehradun")
 
 
 def test_send_alert_without_recipients():
@@ -285,3 +392,5 @@ def test_send_sms_alert_failure():
     with patch.object(app, "Client", side_effect=Exception("bad credentials")):
         result = app.send_sms_alert("Flood warning", "+8801000000000")
     assert result == (False, "bad credentials")
+
+    

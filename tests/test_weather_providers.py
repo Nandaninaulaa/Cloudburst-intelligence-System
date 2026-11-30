@@ -217,13 +217,26 @@ CURRENT_SCENARIOS = {
 }
 
 
-@pytest.mark.parametrize("scenario", sorted(CURRENT_SCENARIOS))
+# Scenarios where the new service intentionally diverges from the legacy
+# implementation: WeatherAPI failures now fall back to Open-Meteo (issue #5)
+# instead of returning None, so equivalence with the old code no longer holds.
+_CURRENT_FALLBACK_SCENARIOS = {
+    "weatherapi_http_error",
+    "weatherapi_connection_error",
+}
+
+
+@pytest.mark.parametrize("scenario", sorted(
+    s for s in CURRENT_SCENARIOS if s not in _CURRENT_FALLBACK_SCENARIOS
+))
 def test_current_weather_matches_previous_implementation(monkeypatch, scenario):
     api_key, query, routes = CURRENT_SCENARIOS[scenario]
     expected, legacy_http = run_legacy(monkeypatch, api_key, routes, "get_weather", query)
     actual, new_http = run_new(api_key, routes, "current_weather", query)
 
-    assert actual == expected
+    # ``source`` is a new field not present in the legacy output; exclude it.
+    actual_cmp = {k: v for k, v in actual.items() if k != "source"} if actual is not None else actual
+    assert actual_cmp == expected
     if expected is not None:
         assert [type(actual[k]) for k in expected] == [type(expected[k]) for k in expected]
     # Same providers called, in the same order, with the same parameters.
@@ -242,7 +255,14 @@ FORECAST_SCENARIOS = {
 }
 
 
-@pytest.mark.parametrize("scenario", sorted(FORECAST_SCENARIOS))
+# Forecast scenarios where the new service intentionally diverges from legacy:
+# WeatherAPI forecast failures now fall back to Open-Meteo (issue #5).
+_FORECAST_FALLBACK_SCENARIOS = {"weatherapi_http_error", "weatherapi_malformed"}
+
+
+@pytest.mark.parametrize("scenario", sorted(
+    s for s in FORECAST_SCENARIOS if s not in _FORECAST_FALLBACK_SCENARIOS
+))
 def test_forecast_matches_previous_implementation(monkeypatch, scenario):
     api_key, query, routes = FORECAST_SCENARIOS[scenario]
     expected, legacy_http = run_legacy(monkeypatch, api_key, routes, "get_forecast", query)
@@ -399,10 +419,18 @@ def test_all_provider_errors_share_a_base_class():
 ])
 def test_api_key_never_appears_in_errors_or_logs(failure):
     logs = []
-    service = build_weather_service(API_KEY, http=FakeHttp({WA_CURRENT: failure, WA_FORECAST: failure}),
-                                    log=logs.append)
-    assert service.current_weather("Dehradun") is None
-    assert service.forecast("Dehradun") == []
+    # Provide Open-Meteo fallback routes so the new fallback path completes.
+    http = FakeHttp({
+        WA_CURRENT: failure,
+        WA_FORECAST: failure,
+        OM_GEOCODE: ok(GEOCODE),
+        OM_FORECAST: ok(OPEN_METEO_CURRENT),
+        OM_ELEVATION: ok(ELEVATION),
+    })
+    service = build_weather_service(API_KEY, http=http, log=logs.append)
+    # current_weather now falls back to Open-Meteo — a non-None result is fine.
+    service.current_weather("Dehradun")
+    service.forecast("Dehradun")
     assert logs, "failures should be logged"
     for message in logs:
         assert API_KEY not in message
@@ -430,3 +458,122 @@ def test_app_module_no_longer_builds_provider_requests():
     source = (Path(__file__).resolve().parents[1] / "src" / "prediction" / "app.py").read_text(encoding="utf-8")
     for fragment in ("weatherapi.com", "open-meteo.com", "requests.get", "import requests"):
         assert fragment not in source
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Issue #5 — Open-Meteo fallback when WeatherAPI fails
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _fallback_routes(wa_failure, include_geocode=True):
+    """Routes for a WeatherAPI failure that then falls back to Open-Meteo."""
+    routes = {
+        WA_CURRENT: wa_failure,
+        OM_GEOCODE: ok(GEOCODE),
+        OM_FORECAST: ok(OPEN_METEO_CURRENT),
+        OM_ELEVATION: ok(ELEVATION),
+    }
+    if not include_geocode:
+        del routes[OM_GEOCODE]
+    return routes
+
+
+@pytest.mark.parametrize("wa_failure", [
+    FakeResponse(401, {"error": {"message": "API key is invalid"}}),
+    FakeResponse(503, {"error": {"message": "Service unavailable"}}),
+    FakeResponse(429, {"error": {"message": "Rate limit exceeded"}}),
+    FakeResponse(200, invalid_json=True),
+    requests.ConnectionError("Connection refused"),
+    requests.Timeout("WeatherAPI timed out"),
+])
+def test_primary_failure_falls_back_to_open_meteo(wa_failure):
+    """WeatherAPI failure (any error) must fall back to Open-Meteo, not return None."""
+    logs = []
+    http = FakeHttp(_fallback_routes(wa_failure))
+    service = build_weather_service(API_KEY, http=http, log=logs.append)
+    result = service.current_weather("Dehradun")
+
+    assert result is not None, "fallback to Open-Meteo should produce a result"
+    assert result.get("source") == "Open-Meteo (fallback)", (
+        f"expected source='Open-Meteo (fallback)', got {result.get('source')!r}"
+    )
+    assert any("fallback" in m.lower() or "retrying" in m.lower() for m in logs), (
+        "a fallback/retry message should have been logged"
+    )
+    # Key must not appear in any log message
+    for msg in logs:
+        assert API_KEY not in msg
+
+
+def test_primary_success_does_not_set_fallback_source():
+    """When WeatherAPI succeeds the source should be 'WeatherAPI', not fallback."""
+    http = FakeHttp({
+        WA_CURRENT: ok(WEATHERAPI_CURRENT),
+        OM_FORECAST: ok(OPEN_METEO_CONSENSUS),
+        OM_ELEVATION: ok(ELEVATION),
+    })
+    service = build_weather_service(API_KEY, http=http, log=lambda _: None)
+    result = service.current_weather("Dehradun")
+    assert result is not None
+    assert result.get("source") == "WeatherAPI"
+
+
+def test_open_meteo_only_service_source_is_open_meteo():
+    """When no API key is set the source should be 'Open-Meteo'."""
+    http = FakeHttp({
+        OM_GEOCODE: ok(GEOCODE),
+        OM_FORECAST: ok(OPEN_METEO_CURRENT),
+        OM_ELEVATION: ok(ELEVATION),
+    })
+    service = build_weather_service(None, http=http, log=lambda _: None)
+    result = service.current_weather("Dehradun")
+    assert result is not None
+    assert result.get("source") == "Open-Meteo"
+
+
+def test_both_providers_failing_returns_none():
+    """When WeatherAPI fails AND Open-Meteo also fails, result must be None."""
+    logs = []
+    http = FakeHttp({
+        WA_CURRENT: FakeResponse(503, {"error": {}}),
+        OM_GEOCODE: FakeResponse(500),
+    })
+    service = build_weather_service(API_KEY, http=http, log=logs.append)
+    result = service.current_weather("Dehradun")
+    assert result is None
+    assert len(logs) >= 1
+
+
+def test_fallback_source_indicates_degraded_state():
+    """The 'Open-Meteo (fallback)' source string is distinct from normal Open-Meteo."""
+    fallback_source = "Open-Meteo (fallback)"
+    normal_source = "Open-Meteo"
+    assert fallback_source != normal_source, (
+        "fallback source must be distinguishable from normal Open-Meteo source"
+    )
+
+
+def test_forecast_falls_back_to_open_meteo_on_weatherapi_failure():
+    """When WeatherAPI forecast fails the service retries with Open-Meteo."""
+    logs = []
+    http = FakeHttp({
+        WA_FORECAST: FakeResponse(503),
+        OM_GEOCODE: ok(GEOCODE),
+        OM_FORECAST: ok(OPEN_METEO_FORECAST),
+    })
+    service = build_weather_service(API_KEY, http=http, log=logs.append)
+    result = service.forecast("Dehradun")
+    assert result, "forecast fallback should return non-empty list"
+    assert any("fallback" in m.lower() or "retrying" in m.lower() for m in logs)
+
+
+def test_forecast_returns_empty_when_both_providers_fail():
+    """Forecast returns [] when WeatherAPI fails and Open-Meteo also fails."""
+    logs = []
+    http = FakeHttp({
+        WA_FORECAST: FakeResponse(503),
+        OM_GEOCODE: FakeResponse(500),
+    })
+    service = build_weather_service(API_KEY, http=http, log=logs.append)
+    result = service.forecast("Dehradun")
+    assert result == []
+    assert len(logs) >= 1

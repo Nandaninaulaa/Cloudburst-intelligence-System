@@ -3,6 +3,11 @@ import types
 from unittest.mock import MagicMock, patch
 
 
+# Snapshot of the modules loaded before the stubs below are installed.
+# Used after the app import to remove what the stub window loaded.
+_modules_before_stubs = set(sys.modules)
+
+
 # Streamlit stub
 streamlit = types.ModuleType("streamlit")
 
@@ -181,6 +186,30 @@ try:
     _spec.loader.exec_module(app)
 except _StopApp:
     pass
+
+# The stubs above were only needed to import app. Remove them, and every
+# src module loaded while they were active, so test modules collected
+# after this one import the real packages. Third party packages are left
+# alone: they never held the stubs.
+_stub_names = (
+    "streamlit",
+    "matplotlib",
+    "matplotlib.pyplot",
+    "folium",
+    "folium.plugins",
+    "streamlit_folium",
+    "dotenv",
+    "twilio",
+    "twilio.rest",
+)
+for _loaded_name in list(sys.modules):
+    if _loaded_name in _modules_before_stubs:
+        continue
+    if _loaded_name == "src.prediction.app":
+        continue
+    if _loaded_name in _stub_names or _loaded_name.startswith("src."):
+        del sys.modules[_loaded_name]
+
 
 
 def teardown_module(module):

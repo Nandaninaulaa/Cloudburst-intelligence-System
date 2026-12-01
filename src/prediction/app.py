@@ -1,4 +1,8 @@
 from src.prediction.risk_utils import RISK_THRESHOLDS, risk_label
+from src.prediction.model_breakdown import (
+    render_model_breakdown_html,
+    run_per_model_predictions,
+)
 from src.prediction.feature_contract import (
     TABULAR_V1,
     FeatureContractError,
@@ -895,39 +899,39 @@ except FeatureContractError as _input_error:
 # -------------------------------
 # ML Prediction (Ensemble Engine)
 # -------------------------------
-rf_prob = rf_model.predict_proba(X_rf)[0][1] * 100
-lstm_raw_prob = None
+import time as _time
+_t0 = _time.time()
+model_breakdown = run_per_model_predictions(
+    X_rf,
+    rain_seq,
+    rf_model=rf_model,
+    xgb_model=xgb_model,
+    stacking_model=stacking_model,
+    lstm_model=lstm_model,
+    lstm_scaler=lstm_scaler,
+    lstm_input_fn=lstm_input,
+)
+_inference_ms = (_time.time() - _t0) * 1000
 
-if xgb_model is not None:
-    xgb_prob = xgb_model.predict_proba(X_rf)[0][1] * 100
-else:
-    xgb_prob = rf_prob
+rf_prob = model_breakdown["rf"].score
+xgb_prob = model_breakdown["xgb"].score
+lstm_raw_prob = model_breakdown["lstm"].score
+stacking_prob = model_breakdown["stacking"].score
 
-if lstm_model is not None and lstm_scaler is not None:
-    # Prepare data for LSTM: shape (1, 4, 1) in temporal order
-    lstm_3d = lstm_input(lstm_scaler, rain_seq)
-    lstm_raw_prob = lstm_model.predict(lstm_3d, verbose=0)[0][0] * 100
-
-if stacking_model is not None:
-    import time
-    t0 = time.time()
-    stacking_prob = stacking_model.predict_proba(X_rf)[0][1] * 100
-    latency_ms = (time.time() - t0) * 1000
+if stacking_prob is not None:
     try:
         import os
         msize = os.path.getsize(BASE_DIR / 'stacking_cloudburst_model.pkl') / (1024 * 1024)
-    except:
+    except Exception:
         msize = 0.0
-    st.sidebar.markdown(f"<div style='font-size:0.75rem; color:#64748b; padding-top:15px; border-top:1px solid #e2e8f0; margin-top:15px;'>⏱ Inference Time: {latency_ms:.1f} ms | 📦 Model Size: {msize:.1f} MB</div>", unsafe_allow_html=True)
-else:
-    stacking_prob = None
+    st.sidebar.markdown(f"<div style='font-size:0.75rem; color:#64748b; padding-top:15px; border-top:1px solid #e2e8f0; margin-top:15px;'>⏱ Inference Time: {_inference_ms:.1f} ms | 📦 Model Size: {msize:.1f} MB</div>", unsafe_allow_html=True)
 
 if lstm_raw_prob is not None:
     # Advanced Weighted Average Ensemble
     if stacking_prob is not None:
         ml_prob = (0.50 * lstm_raw_prob) + (0.50 * stacking_prob)
         st.sidebar.markdown(f"<div style='font-size:0.75rem; color:#059669; padding-top:10px;'>Meta-Learner Ensemble Active (Stacking: {stacking_prob:.0f}% | Attn-LSTM: {lstm_raw_prob:.0f}%)</div>", unsafe_allow_html=True)
-    elif xgb_model is not None:
+    elif xgb_prob is not None:
         ml_prob = (0.40 * lstm_raw_prob) + (0.30 * xgb_prob) + (0.30 * rf_prob)
         st.sidebar.markdown(f"<div style='font-size:0.75rem; color:#059669; padding-top:10px;'>Hybrid Ensemble Active (LSTM: {lstm_raw_prob:.0f}% | XGB: {xgb_prob:.0f}% | RF: {rf_prob:.0f}%)</div>", unsafe_allow_html=True)
     else:
@@ -937,7 +941,7 @@ else:
     if stacking_prob is not None:
         ml_prob = stacking_prob
         st.sidebar.markdown(f"<div style='font-size:0.75rem; color:#d97706; padding-top:10px;'>Stacking Meta-Learner Active (Stacking: {stacking_prob:.0f}%)</div>", unsafe_allow_html=True)
-    elif xgb_model is not None:
+    elif xgb_prob is not None:
         ml_prob = (0.50 * xgb_prob) + (0.50 * rf_prob)
         st.sidebar.markdown(f"<div style='font-size:0.75rem; color:#d97706; padding-top:10px;'>RF + XGB Active (XGB: {xgb_prob:.0f}% | RF: {rf_prob:.0f}%)</div>", unsafe_allow_html=True)
     else:
@@ -1203,7 +1207,7 @@ with tab1:
             </div>
         </div>
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.8rem;font-size:0.75rem;color:#64748b;">
-            <span>Model agreement indicator (not calibrated confidence)</span>
+            <span>Heuristic model agreement (based on model disagreement, not a statistical confidence interval)</span>
             <span style="color:{conf_color};font-weight:700;">{conf_label} ({conf_score:.1f}%)</span>
         </div>
         <div style="height:11px;background:#f1f5f9;border-radius:99px;overflow:hidden;">
@@ -1221,6 +1225,17 @@ with tab1:
         </div>
     </div>
     """, unsafe_allow_html=True)
+
+    st.markdown(
+        render_model_breakdown_html(
+            model_breakdown,
+            hybrid_index=probability,
+            agreement_score=conf_score,
+            agreement_label=conf_label,
+            agreement_color=conf_color,
+        ),
+        unsafe_allow_html=True,
+    )
 
     st.markdown("<div style='height:0.6rem'></div>", unsafe_allow_html=True)
 

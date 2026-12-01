@@ -1,0 +1,101 @@
+{
+  "manifest_version": "1.0",
+  "description": "Versioned inventory and integrity manifest for CloudBurst Intelligence System model artifacts.",
+  "artifacts": [
+    {
+      "id": "rf",
+      "filename": "rf_cloudburst_model.pkl",
+      "model_family": "random_forest",
+      "artifact_format": "joblib_pkl",
+      "feature_schema_version": "TABULAR_V1",
+      "required": true,
+      "sha256": "7ae424e4b0a61819e9b24c07049bba8432f42cc9aeba5c2f4f95828fdba7b2a2",
+      "training_metadata": {
+        "provenance": "legacy_committed_artifact",
+        "trained_at": null,
+        "training_script": "src/training/train_rf.py",
+        "dataset": null
+      },
+      "library_versions": {
+        "scikit-learn": null,
+        "joblib": null
+      }
+    },
+    {
+      "id": "xgb",
+      "filename": "xgb_cloudburst_model.pkl",
+      "model_family": "xgboost",
+      "artifact_format": "joblib_pkl",
+      "feature_schema_version": "TABULAR_V1",
+      "required": false,
+      "sha256": "8e72b75f16574df2ab7b95b0a9f8c62637cffb651c1c466c17528626189f5dec",
+      "training_metadata": {
+        "provenance": "legacy_committed_artifact",
+        "trained_at": null,
+        "training_script": "src/training/train_rf.py",
+        "dataset": null
+      },
+      "library_versions": {
+        "xgboost": null,
+        "joblib": null
+      }
+    },
+    {
+      "id": "stacking",
+      "filename": "stacking_cloudburst_model.pkl",
+      "model_family": "stacking_ensemble",
+      "artifact_format": "joblib_pkl",
+      "feature_schema_version": "TABULAR_V1",
+      "required": false,
+      "sha256": "ef7939980cade132fba31fa5c07b778c89b9925f6d00402bf6935a66904fa8e6",
+      "training_metadata": {
+        "provenance": "legacy_committed_artifact",
+        "trained_at": null,
+        "training_script": "src/training/train_rf.py",
+        "dataset": null
+      },
+      "library_versions": {
+        "scikit-learn": null,
+        "xgboost": null,
+        "joblib": null
+      }
+    },
+    {
+      "id": "lstm",
+      "filename": "cloudburst_lstm_model.keras",
+      "model_family": "attention_lstm",
+      "artifact_format": "keras",
+      "feature_schema_version": "RAINFALL_SEQUENCE_V1",
+      "required": false,
+      "sha256": "3ca77b371f82de95eebc94da99e94ac7bee17c6b0ca213771ca873704b102268",
+      "training_metadata": {
+        "provenance": "legacy_committed_artifact",
+        "trained_at": null,
+        "training_script": "src/training/train_lstm.py",
+        "dataset": null
+      },
+      "library_versions": {
+        "tensorflow": null
+      }
+    },
+    {
+      "id": "lstm_scaler",
+      "filename": "lstm_scaler.pkl",
+      "model_family": "minmax_scaler",
+      "artifact_format": "joblib_pkl",
+      "feature_schema_version": "RAINFALL_SEQUENCE_V1",
+      "required": false,
+      "sha256": "752c72acff27234c164c7711c349b69f8963868dc70b0a518b94c17f4da0324e",
+      "training_metadata": {
+        "provenance": "legacy_committed_artifact",
+        "trained_at": null,
+        "training_script": "src/training/train_lstm.py",
+        "dataset": null
+      },
+      "library_versions": {
+        "scikit-learn": null,
+        "joblib": null
+      }
+    }
+  ]
+}

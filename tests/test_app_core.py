@@ -1,4 +1,6 @@
+import os
 import sys
+import tempfile
 import types
 from unittest.mock import MagicMock, patch
 
@@ -172,6 +174,14 @@ sys.modules["twilio.rest"] = twilio_rest
 joblib_load_patcher = patch("joblib.load", MagicMock())
 joblib_load_patcher.start()
 
+# Point the dashboard's database at a scratch directory BEFORE app.py is
+# imported: importing the app runs the real init_db(), and without this the
+# test suite would create data/prediction_history.sqlite3 in the repo.
+_APP_TEST_DB_DIR = tempfile.mkdtemp(prefix="cloudburst-app-test-db-")
+_APP_TEST_DB_PATH = os.path.join(_APP_TEST_DB_DIR, "prediction_history.sqlite3")
+_PREVIOUS_PREDICTION_DB_PATH = os.environ.get("PREDICTION_DB_PATH")
+os.environ["PREDICTION_DB_PATH"] = _APP_TEST_DB_PATH
+
 import importlib.util
 
 _spec = importlib.util.find_spec("src.prediction.app")
@@ -187,6 +197,10 @@ def teardown_module(module):
     """Undo the module-level patches so they do not leak into other test files."""
     requests_get_patcher.stop()
     joblib_load_patcher.stop()
+    if _PREVIOUS_PREDICTION_DB_PATH is None:
+        os.environ.pop("PREDICTION_DB_PATH", None)
+    else:
+        os.environ["PREDICTION_DB_PATH"] = _PREVIOUS_PREDICTION_DB_PATH
 
 
 def test_calculate_confidence_full_agreement():
@@ -365,6 +379,164 @@ def test_send_sms_alert_failure():
     assert result == (False, "bad credentials")
 
 
+    
+# ── Persistent prediction database (issue #2) ─────────────────────────
+
+from src.prediction import database as _database
+
+
+def test_app_import_uses_tmp_database():
+    # Importing app.py runs the real init_db(); it must land in the scratch
+    # directory, never in data/ under the repo.
+    assert app.DB_INIT_ERROR is None
+    assert app.DB_AVAILABLE is True
+    assert os.path.exists(_APP_TEST_DB_PATH)
+    assert not os.path.exists(
+        os.path.join(os.path.dirname(__file__), "..", "data", "prediction_history.sqlite3")
+    )
+
+
+def test_app_uses_real_database_functions_not_noop_fallbacks():
+    for name in (
+        "init_db",
+        "save_prediction",
+        "get_recent_logs",
+        "clear_logs",
+        "add_watchlist_location",
+        "remove_watchlist_location",
+        "get_watchlist",
+    ):
+        assert getattr(app, name).__module__ == "src.prediction.database"
+
+
+def test_log_prediction_once_saves_once_per_session():
+    app._log_prediction_once("Dehradun", "12.3 mm", "risk index 87.1/100", "HIGH")
+    app._log_prediction_once("Dehradun", "12.3 mm", "risk index 87.1/100", "HIGH")
+    rows = _database.get_recent_logs(db_path=_APP_TEST_DB_PATH)
+    assert len([r for r in rows if r["location"] == "Dehradun"]) == 1
+
+
+def test_log_prediction_once_saves_changed_prediction():
+    app._log_prediction_once("Kedarnath", "4.0 mm", "risk index 20.0/100", "LOW")
+    app._log_prediction_once("Kedarnath", "9.9 mm", "risk index 55.0/100", "MODERATE")
+    rows = _database.get_recent_logs(db_path=_APP_TEST_DB_PATH)
+    assert len([r for r in rows if r["location"] == "Kedarnath"]) == 2
+
+
+def test_log_prediction_once_failed_save_does_not_update_dedup_state():
+    import pytest
+
+    key = ("Badrinath", "1.0 mm", "risk index 10.0/100", "LOW")
+    with patch.object(app, "save_prediction", side_effect=Exception("disk full")):
+        with pytest.raises(Exception, match="disk full"):
+            app._log_prediction_once(*key)
+    assert streamlit.session_state.get("_last_saved_prediction") != key
+    # The retry succeeds once the database works again.
+    assert app._log_prediction_once(*key) is True
+    rows = _database.get_recent_logs(db_path=_APP_TEST_DB_PATH)
+    assert len([r for r in rows if r["location"] == "Badrinath"]) == 1
+
+
+def test_app_import_reports_database_init_failure():
+    import importlib
+
+    import pytest
+
+    errors = []
+    had_error_attr = "error" in streamlit.__dict__
+    old_error = streamlit.__dict__.get("error")
+    streamlit.error = errors.append
+    blocker = tempfile.NamedTemporaryFile(delete=False)
+    blocker.close()
+    previous_env = os.environ.get("PREDICTION_DB_PATH")
+    os.environ["PREDICTION_DB_PATH"] = os.path.join(
+        blocker.name, "prediction_history.sqlite3"
+    )
+    try:
+        try:
+            importlib.reload(app)
+        except _StopApp:
+            pass
+        assert app.DB_INIT_ERROR is not None
+        assert app.DB_AVAILABLE is False
+        assert any("unavailable" in message for message in errors)
+    finally:
+        if previous_env is None:
+            os.environ.pop("PREDICTION_DB_PATH", None)
+        else:
+            os.environ["PREDICTION_DB_PATH"] = previous_env
+        if had_error_attr:
+            streamlit.error = old_error
+        else:
+            del streamlit.error
+        os.unlink(blocker.name)
+        try:
+            importlib.reload(app)
+        except _StopApp:
+            pass
+    assert app.DB_INIT_ERROR is None
+    assert app.DB_AVAILABLE is True
+
+
+def test_app_import_uses_dotenv_db_path(monkeypatch, tmp_path):
+    """PREDICTION_DB_PATH from .env is the database opened at startup.
+
+    Regression test: app.py used to call init_db() before load_dotenv(), so
+    a path configured in .env was ignored at startup — the default database
+    was created instead, while later operations used the .env path.
+    """
+    import importlib
+    from pathlib import Path
+
+    dotenv_path = tmp_path / "from-dotenv.sqlite3"
+    # load_dotenv() with no argument searches upward from the calling file
+    # (app.py), not from the working directory, so the .env belongs at the
+    # repository root — exactly where a user keeps it. It is removed again
+    # in the finally block below.
+    repo_root = Path(app.__file__).resolve().parent.parent.parent
+    env_file = repo_root / ".env"
+    assert not env_file.exists(), "a repo-root .env already exists; refusing to overwrite it"
+    env_file.write_text(f"PREDICTION_DB_PATH={dotenv_path}\n")
+    default_db = _database.DEFAULT_DB_PATH
+    default_existed = default_db.exists()
+    default_mtime = default_db.stat().st_mtime_ns if default_existed else None
+
+    # The real python-dotenv loader, not the module-level no-op stub: the
+    # point of this test is that app.py loads .env before init_db().
+    stub_dotenv = sys.modules["dotenv"]
+    monkeypatch.delitem(sys.modules, "dotenv")
+    import dotenv  # noqa: F401  (real loader from site-packages)
+
+    monkeypatch.delenv("PREDICTION_DB_PATH", raising=False)
+    try:
+        try:
+            importlib.reload(app)
+        except _StopApp:
+            pass
+        assert app.DB_INIT_ERROR is None
+        assert app.DB_AVAILABLE is True
+        assert dotenv_path.exists()
+        assert _database._resolve_db_path() == dotenv_path
+        # A write through the imported app lands in the .env database.
+        app.save_prediction("Dehradun", "12.3 mm", "risk index 87.1/100", "HIGH")
+        rows = _database.get_recent_logs(db_path=dotenv_path)
+        assert len(rows) == 1 and rows[0]["location"] == "Dehradun"
+        # The default database was not created or touched by this import.
+        assert default_db.exists() is default_existed
+        if default_existed:
+            assert default_db.stat().st_mtime_ns == default_mtime
+    finally:
+        env_file.unlink(missing_ok=True)
+        sys.modules["dotenv"] = stub_dotenv
+        # Restore the module-level scratch database before re-importing, so
+        # the reload below cannot create the default database.
+        os.environ["PREDICTION_DB_PATH"] = _APP_TEST_DB_PATH
+        try:
+            importlib.reload(app)
+        except _StopApp:
+            pass
+
+
 def test_send_alert_trims_valid_recipients_before_smtp():
     server = MagicMock()
     with patch.object(app, "SENDER_EMAIL", "alerts@example.com"):
@@ -435,5 +607,3 @@ def test_render_manual_advisory_send_blocks_invalid_recipients_with_field_errors
     assert len(errors) == 2
     assert errors[0].startswith("Email:")
     assert errors[1].startswith("SMS:")
-
-    

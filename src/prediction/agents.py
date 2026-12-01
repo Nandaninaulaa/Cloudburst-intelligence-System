@@ -3,6 +3,9 @@
 from src.prediction.risk_utils import risk_label
 
 
+ROUTE_SAFETY_NOTICE = ("ROUTE INFORMATION: UNVERIFIED. No live official route source is connected. " "Do not use sample route labels or assembly points for navigation or evacuation. " "Follow current instructions from district authorities and emergency services.")
+
+
 class WeatherMonitoringAgent:
     def run(self, weather):
         rainfall = float(weather["rainfall"])
@@ -63,11 +66,14 @@ class EvacuationPlanningAgent:
         return {
             "evacuation_required": None,
             "decision_status": "NOT_ASSESSED",
+            "route_status": "UNVERIFIED",
+            "route_guidance": ROUTE_SAFETY_NOTICE,
             "urgency": "Advisory only",
             "action_plan": [
                 "Check current official bulletins from IMD and local disaster-management authorities.",
                 "Follow instructions issued by competent local officials.",
                 "Keep household emergency contacts and essential items accessible.",
+                ROUTE_SAFETY_NOTICE,
             ],
             "decision_note": (
                 "This prototype does not determine whether or where anyone should evacuate."
@@ -99,7 +105,8 @@ class CommunicationAgent:
             "This is not an official warning and does not issue evacuation instructions. "
             "Check current IMD bulletins and instructions from your State/District "
             "Disaster Management Authority. Do not use model outputs to choose routes "
-            "or decide whether to evacuate."
+            "or decide whether to evacuate. "
+            + ROUTE_SAFETY_NOTICE
         )
         return {
             "sms_alert": message,

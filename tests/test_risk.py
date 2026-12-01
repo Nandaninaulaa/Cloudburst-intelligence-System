@@ -71,3 +71,19 @@ def test_communication_agent_only_generates_an_advisory():
     assert "evacuate via" not in message
     assert "evacuate immediately" not in message
     assert "you should evacuate" not in message
+
+
+
+def test_evacuation_agent_marks_routes_unverified():
+    result = EvacuationPlanningAgent().run("Severe")
+    assert result["route_status"] == "UNVERIFIED"
+    assert "UNVERIFIED" in result["route_guidance"]
+    assert "live official route source" in result["route_guidance"]
+    assert any("UNVERIFIED" in item for item in result["action_plan"])
+
+
+def test_communication_agent_warns_against_unverified_routes():
+    result = CommunicationAgent().run("Dehradun", "Severe")
+    for channel in ("sms_alert", "email_alert", "dashboard_alert"):
+        assert "ROUTE INFORMATION: UNVERIFIED" in result[channel]
+        assert "live official route source" in result[channel]

@@ -36,7 +36,7 @@ class IMERGConfig:
     start: datetime
     end: datetime
     product: str = "GPM_3IMERGHH"
-    version: str = "V07"
+    version: str | None = None
     temporal_minutes: int = 30
 
     def __post_init__(self):
@@ -72,6 +72,15 @@ def timestamp_from_name(path: Path) -> datetime:
         match.group(1) + match.group(2),
         "%Y%m%d%H%M%S",
     ).replace(tzinfo=timezone.utc)
+
+
+def version_from_name(path: Path) -> str:
+    match = re.search(r"\.(V\d{2}[A-Z]?)\.HDF5$", path.name, re.IGNORECASE)
+
+    if not match:
+        raise ValueError(f"Cannot determine IMERG version from filename: {path.name}")
+
+    return match.group(1).upper()
 
 
 def is_hdf5(path: Path) -> bool:
@@ -140,7 +149,17 @@ def process_granule(path: Path, config: IMERGConfig) -> pd.DataFrame:
         if lat.ndim != 1 or lon.ndim != 1:
             raise ValueError("Latitude and longitude must be 1D")
 
-        rain = np.squeeze(rain)
+        # Remove extra singleton dimensions without collapsing a 1x1 grid.
+        while rain.ndim > 2:
+            singleton_axes = [
+                axis for axis, size in enumerate(rain.shape) if size == 1
+            ]
+            if not singleton_axes:
+                raise ValueError("Unexpected precipitation array dimensions")
+            rain = np.squeeze(rain, axis=singleton_axes[0])
+
+        if rain.ndim != 2:
+            raise ValueError("Precipitation data must be a 2D grid")
 
         if rain.shape == (len(lat), len(lon)):
             pass
@@ -192,6 +211,8 @@ def process_granule(path: Path, config: IMERGConfig) -> pd.DataFrame:
 
     valid = np.isfinite(sub)
 
+    granule_version = version_from_name(path)
+
     return pd.DataFrame({
         "timestamp_utc": np.repeat(
             timestamp.isoformat(),
@@ -205,7 +226,7 @@ def process_granule(path: Path, config: IMERGConfig) -> pd.DataFrame:
         ),
         "source": "NASA_GPM_IMERG",
         "product": config.product,
-        "version": config.version,
+        "version": granule_version,
         "source_file": path.name,
     }, columns=OUTPUT_COLUMNS)
 
@@ -258,7 +279,11 @@ def ingest(urls, config: IMERGConfig, raw_dir: Path, output_csv: Path):
     metadata = {
         "source": "NASA GPM IMERG",
         "product": config.product,
-        "version": config.version,
+        "version": (
+            sorted(result["version"].dropna().unique().tolist())
+            if not result.empty
+            else []
+        ),
         "bbox": list(config.bbox),
         "start_utc": config.start.isoformat(),
         "end_utc": config.end.isoformat(),

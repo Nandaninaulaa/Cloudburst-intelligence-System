@@ -7,7 +7,7 @@ Open-Meteo or WeatherAPI observations.
 ## Product
 
 - Product: GPM_3IMERGHH
-- Version: V07
+- Version: extracted from each granule filename (for example, V07B)
 - Temporal resolution: 30 minutes
 - Format: HDF5
 - Expected datasets:

@@ -87,3 +87,51 @@ def test_communication_agent_warns_against_unverified_routes():
     for channel in ("sms_alert", "email_alert", "dashboard_alert"):
         assert "ROUTE INFORMATION: UNVERIFIED" in result[channel]
         assert "live official route source" in result[channel]
+
+@pytest.mark.parametrize(
+    "channel",
+    ["sms_alert", "email_alert", "dashboard_alert"],
+)
+def test_all_communication_channels_are_non_directive_and_unverified(channel):
+    result = CommunicationAgent().run("Dehradun", "Severe")
+    message = result[channel].lower()
+
+    assert result["advisory_only"] is True
+    assert "not an official warning" in message
+    assert "route information: unverified" in message
+    assert "no live official route source is connected" in message
+    assert "do not use model outputs to choose routes" in message
+    assert "or decide whether to evacuate" in message
+
+    assert "verified route" not in message
+    assert "safe route" not in message
+    assert "officially verified" not in message
+
+
+def test_evacuation_action_plan_contains_only_non_directive_guidance():
+    result = EvacuationPlanningAgent().run("Severe")
+
+    assert result["evacuation_required"] is None
+    assert result["decision_status"] == "NOT_ASSESSED"
+    assert result["route_status"] == "UNVERIFIED"
+
+    action_plan = " ".join(result["action_plan"]).lower()
+
+    assert "check current official bulletins" in action_plan
+    assert "follow instructions issued by competent local officials" in action_plan
+    assert "route information: unverified" in action_plan
+
+    assert "evacuate via" not in action_plan
+    assert "take this route" not in action_plan
+    assert "use this route" not in action_plan
+    assert "evacuate immediately" not in action_plan
+
+
+def test_evacuation_agent_never_makes_an_evacuation_decision():
+    result = EvacuationPlanningAgent().run("Severe")
+
+    assert result["evacuation_required"] is None
+    assert result["decision_status"] == "NOT_ASSESSED"
+    assert "does not determine whether or where anyone should evacuate" in (
+        result["decision_note"]
+    )

@@ -1242,6 +1242,8 @@ with tab1:
             f"Model risk index: {probability:.1f}/100\n"
             f"Rainfall input: {base:.1f} mm\n"
             f"Time: {now.strftime('%Y-%m-%d %H:%M')}\n\n"
+            "ROUTE INFORMATION: UNVERIFIED — no live official route source is connected. "
+            "Do not use sample route labels or assembly points for navigation or evacuation. "
             "This prototype does not issue warnings or evacuation orders. "
             "Check current IMD and State/District Disaster Management Authority "
             "updates and follow competent local officials. Do not use model "
@@ -1870,7 +1872,9 @@ with tab7:
 # ══════════════════════════════════════════════════════
 with tab8:
     st.warning(
-        "ADVISORY / DEMONSTRATION ONLY. Population figures, route labels, assembly points, "
+        "ADVISORY / DEMONSTRATION ONLY. ROUTE INFORMATION IS UNVERIFIED; no live official route source is connected. "
+        "Do not use sample route labels or assembly points for navigation or evacuation. "
+        "Population figures, route labels, assembly points, "
         "resource counts, timelines, and generated messages are not verified operational "
         "data. This prototype does not make evacuation decisions. Use current official "
         "bulletins and directions from IMD and competent State/District disaster-management "
@@ -2142,8 +2146,9 @@ with tab8:
             f"Prototype model risk index: {prob_val:.1f}/100 ({classification}).\n"
             f"Rainfall input: {base:.1f} mm.\n\n"
             "This experimental system is not an official warning service and "
-            "does not issue evacuation orders or verify routes, shelters, or local "
-            "conditions. Check current India Meteorological Department bulletins "
+            "does not issue evacuation orders or verify routes, shelters, or local conditions. "
+            "ROUTE INFORMATION: UNVERIFIED — no live official route source is connected. "
+            "Check current India Meteorological Department bulletins "
             "and instructions from your State/District Disaster Management Authority. "
             "Follow competent local officials; do not make evacuation or route "
             "decisions using this model."

@@ -120,3 +120,21 @@ The tests cover the strict risk-band boundaries, invalid score inputs, shared ag
 ## Important operational note
 
 Use official forecasts and instructions from IMD and the competent local disaster-management authorities. Do not use the prototype's score, generated message, sample route data, or estimated lead time as an official warning, evacuation instruction, or assurance of safety.
+
+## NASA IMERG ingestion
+
+The project includes a separate NASA GPM IMERG
+half-hourly rainfall ingestion pipeline.
+
+Implementation:
+- src/ingestion/imerg.py
+
+Documentation:
+- docs/imerg-ingestion.md
+
+Tests:
+- tests/test_imerg_ingestion.py
+
+Satellite rainfall retains its own source metadata
+and is not silently mixed with weather-provider data.
+The existing model feature contract is unchanged.

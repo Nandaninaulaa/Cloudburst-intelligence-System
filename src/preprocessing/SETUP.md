@@ -1,5 +1,8 @@
 # GeoAI CloudBurst — Setup Guide
 
+For the current Streamlit app, follow the [repository setup instructions](../../README.md).
+The agent design below is historical. The current app does not read an Anthropic API key.
+
 ## What's New vs Your Original Code
 
 | Feature | Before | After |
@@ -31,10 +34,14 @@ metrics_lstm.json                 (your existing file)
 lstm_history.json                 (your existing file)
 ```
 
-### 2. Set up environment variables
+### 2. Optional environment settings
+
+From the repository root, copy [`.env.example`](../../.env.example) if you want to
+configure WeatherAPI.com, manual email or SMS advisories, or the cooldown.
+Leave unused credentials empty. Open-Meteo works without a key.
+
 ```bash
 cp .env.example .env
-# Edit .env and fill in your keys
 ```
 
 ### 3. Install dependencies
@@ -44,7 +51,7 @@ pip install -r requirements.txt
 
 ### 4. Run
 ```bash
-streamlit run app.py
+streamlit run src/prediction/app.py
 ```
 
 ---
@@ -119,22 +126,8 @@ For production, replace with a proper vector database (Pinecone, ChromaDB, FAISS
 
 ---
 
-## Anthropic API Key
-
-Get your key at: https://console.anthropic.com
-
-The system uses `claude-sonnet-4-20250514` for all 5 agents.
-Estimated cost per full agent run: ~$0.02–0.05 (very low).
-
-If no API key is provided, all agents fall back to high-quality
-rule-based responses — the system still works, just without LLM reasoning.
-
----
-
 ## Production Deployment Notes
 
-1. **Never commit `.env` to git** — add it to `.gitignore`
+1. **Never commit `.env` to git**
 2. **For Streamlit Cloud**: add secrets in the Streamlit Cloud dashboard
 3. **For Docker**: pass env vars with `-e` flags
-4. **Rate limiting**: add a session-based cooldown before calling agents
-   to avoid excessive API costs in multi-user deployments

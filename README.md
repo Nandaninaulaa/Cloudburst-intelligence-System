@@ -85,7 +85,20 @@ python -m pip install -r requirements-dev.txt
 
 ### 3. Configure optional services
 
-Copy .env.example to .env and add only the credentials you intend to use. Never commit secrets. Email/SMS sending is a manual action and generated drafts are labelled as non-official advisories.
+The app can run without credentials. To configure integrations or change the advisory cooldown, copy [`.env.example`](.env.example) from the repository root and edit your local `.env`. Never commit it.
+
+```bash
+cp .env.example .env
+```
+
+| Feature | Settings |
+| --- | --- |
+| Weather | Leave `WEATHER_API_KEY` empty for Open-Meteo or supply a WeatherAPI.com key. |
+| Email | Set `SENDER_EMAIL` and `SENDER_PASS` with a Gmail address and app password. |
+| SMS | Set `TWILIO_SID`, `TWILIO_AUTH` and `TWILIO_PHONE` for the sending account. |
+| Advisory cooldown | `ADVISORY_COOLDOWN_MINUTES` defaults to 30. Leave `ADVISORY_COOLDOWN_DB` commented to use `data/advisory_cooldown.sqlite3`. |
+
+Email and SMS require a manual send. Generated drafts are labelled as non-official advisories.
 
 ### 4. Run the dashboard
 

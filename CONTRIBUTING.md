@@ -58,8 +58,9 @@ pip install -r requirements.txt
 
 ### Configure Environment Variables
 
-Copy `.env.example` to `.env` and configure the required
-API credentials.
+From the repository root, copy [`.env.example`](.env.example) to `.env`
+if you need WeatherAPI.com, Gmail, Twilio or custom cooldown settings.
+See the [README](README.md) for the defaults. You can run locally without credentials.
 
 Never commit your `.env` file or expose API keys.
 

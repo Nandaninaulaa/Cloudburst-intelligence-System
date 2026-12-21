@@ -1,8 +1,7 @@
 """Provider selection, consensus blending and the dashboard data contract.
 
 The Streamlit app calls :class:`WeatherService` and never talks to a provider
-directly. Provider selection and the consensus rules are unchanged from the
-original in-app implementation (see ``docs/weather-providers.md``):
+directly. Provider selection and the consensus rules are:
 
 * No usable ``WEATHER_API_KEY``: Open-Meteo supplies current conditions,
   forecast and elevation.
@@ -11,7 +10,10 @@ original in-app implementation (see ``docs/weather-providers.md``):
   and humidity trends and an 80/20 (Open-Meteo/WeatherAPI) blend for humidity,
   pressure and wind. Temperature and precipitation stay 100% WeatherAPI. If the
   sample fails, WeatherAPI values are used alone and ``consensus`` is False.
-* A WeatherAPI failure is not retried with Open-Meteo (that fallback is issue #5).
+* WeatherAPI failure (issue #5): if WeatherAPI raises any WeatherProviderError,
+  the service retries the request with Open-Meteo and sets ``source`` to
+  ``"Open-Meteo (fallback)"`` so the dashboard can display a degraded-state
+  indicator. Neither provider succeeding returns None.
 """
 
 from typing import Callable, Dict, List, Optional
@@ -42,8 +44,14 @@ def observation_to_dashboard(
     pressure_delta=0,
     humidity_delta=0,
     consensus: bool = False,
+    source: Optional[str] = None,
 ) -> Dict:
-    """The ``wx`` dict consumed by the dashboard and the prediction pipeline."""
+    """The ``wx`` dict consumed by the dashboard and the prediction pipeline.
+
+    ``source`` identifies which provider actually supplied the data:
+    ``"WeatherAPI"``, ``"Open-Meteo"``, or ``"Open-Meteo (fallback)"`` when
+    WeatherAPI failed and Open-Meteo was used as the fallback (issue #5).
+    """
     location = observation.location
     return {
         "precip": round(observation.precipitation_mm, 2),
@@ -65,6 +73,7 @@ def observation_to_dashboard(
         "name": location.name,
         "country": location.country,
         "consensus": consensus,
+        "source": source,
     }
 
 
@@ -130,13 +139,23 @@ class WeatherService:
             return 0
 
     def current_weather(self, query: str) -> Optional[Dict]:
-        """Dashboard ``wx`` dict for a city name or ``"lat,lon"``; None on failure."""
+        """Dashboard ``wx`` dict for a city name or ``"lat,lon"``; None on failure.
+
+        When WeatherAPI is configured but raises a WeatherProviderError,
+        Open-Meteo is used as a fallback and the returned dict carries
+        ``source="Open-Meteo (fallback)"`` so the dashboard can show a
+        degraded-state indicator.  Neither provider succeeding returns None.
+        """
         if self.weatherapi is None:
             return self._open_meteo_current(query)
         return self._weatherapi_current(query)
 
     def forecast(self, query: str) -> List[Dict]:
-        """Dashboard forecast rows; an empty list on failure."""
+        """Dashboard forecast rows; an empty list on failure.
+
+        When WeatherAPI is configured but raises a WeatherProviderError,
+        Open-Meteo is used as the fallback source for forecast data.
+        """
         try:
             if self.weatherapi is not None:
                 hours = self.weatherapi.hourly_forecast(query)
@@ -145,11 +164,20 @@ class WeatherService:
         except LocationNotFoundError:
             return []
         except WeatherProviderError as error:
-            self.log(f"Forecast error: {error}")
-            return []
+            if self.weatherapi is not None:
+                # Primary (WeatherAPI) failed — retry with Open-Meteo
+                self.log(f"Forecast error from primary provider: {error}; retrying with Open-Meteo")
+                try:
+                    hours = self.open_meteo.hourly_forecast(self.open_meteo.resolve_location(query))
+                except (LocationNotFoundError, WeatherProviderError) as fallback_error:
+                    self.log(f"Open-Meteo forecast fallback also failed: {fallback_error}")
+                    return []
+            else:
+                self.log(f"Forecast error: {error}")
+                return []
         return forecast_to_dashboard(hours)
 
-    def _open_meteo_current(self, query: str) -> Optional[Dict]:
+    def _open_meteo_current(self, query: str, source: str = "Open-Meteo") -> Optional[Dict]:
         try:
             observation = self.open_meteo.current_conditions(self.open_meteo.resolve_location(query))
         except LocationNotFoundError:
@@ -170,14 +198,15 @@ class WeatherService:
             pressure_delta=pressure_delta,
             humidity_delta=humidity_delta,
             consensus=False,
+            source=source,
         )
 
     def _weatherapi_current(self, query: str) -> Optional[Dict]:
         try:
             observation = self.weatherapi.current_conditions(query)
         except WeatherProviderError as error:
-            self.log(f"Primary weather API error: {error}")
-            return None
+            self.log(f"Primary weather API error: {error}; retrying with Open-Meteo fallback")
+            return self._open_meteo_current(query, source="Open-Meteo (fallback)")
 
         location = observation.location
         pressure_delta = humidity_delta = 0
@@ -204,6 +233,7 @@ class WeatherService:
             pressure_delta=pressure_delta,
             humidity_delta=humidity_delta,
             consensus=consensus,
+            source="WeatherAPI",
         )
 
 

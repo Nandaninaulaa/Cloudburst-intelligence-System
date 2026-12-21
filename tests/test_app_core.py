@@ -155,16 +155,16 @@ dotenv.load_dotenv = _noop
 sys.modules["dotenv"] = dotenv
 
 
-# Network guard: keep the real ``requests`` module (other test modules rely on
-# its exception classes, e.g. ``requests.Timeout``) and only make ``get`` fail,
-# so importing the app never reaches the network. Stopped in teardown_module.
+# Network guard: preserve real requests exception classes
+# while preventing unintended network calls during tests.
 import requests
 
 requests_get_patcher = patch.object(
-    requests, "get", side_effect=requests.RequestException("network disabled in tests")
+    requests,
+    "get",
+    side_effect=requests.RequestException("network disabled in tests"),
 )
 requests_get_patcher.start()
-
 
 # Twilio stubs
 twilio = types.ModuleType("twilio")
@@ -218,13 +218,23 @@ def test_calculate_confidence_partial_agreement():
 
     
 
-# Weather fetching goes through ``app.weather_service`` (src/weather). These
-# tests drive the real Open-Meteo adapter with a fake HTTP client, so they
-# exercise the same parsing the dashboard uses without touching the network.
-from src.weather import WeatherService
-from src.weather.open_meteo import ELEVATION_URL, FORECAST_URL, GEOCODING_URL, OpenMeteoProvider
 
-_DEHRADUN = {"latitude": 30.27, "longitude": 78.0, "name": "Dehradun", "country": "India"}
+# Weather fetching goes through app.weather_service (src/weather).
+# Use fake HTTP responses to test parsing without network calls.
+from src.weather import WeatherService
+from src.weather.open_meteo import (
+    ELEVATION_URL,
+    FORECAST_URL,
+    GEOCODING_URL,
+    OpenMeteoProvider,
+)
+
+_DEHRADUN = {
+    "latitude": 30.27,
+    "longitude": 78.0,
+    "name": "Dehradun",
+    "country": "India",
+}
 
 
 class _FakeResponse:
@@ -237,7 +247,7 @@ class _FakeResponse:
 
 
 class _RouteHttp:
-    """Answers by URL; a route value is a payload dict or an exception to raise."""
+    """Answers by URL with a payload or an exception."""
 
     def __init__(self, routes):
         self.routes = routes
@@ -251,21 +261,33 @@ class _RouteHttp:
 
 def _open_meteo_service(forecast, geocoding=None, elevation=640):
     routes = {
-        GEOCODING_URL: geocoding if geocoding is not None else {"results": [_DEHRADUN]},
+        GEOCODING_URL: (
+            geocoding
+            if geocoding is not None
+            else {"results": [_DEHRADUN]}
+        ),
         FORECAST_URL: forecast,
         ELEVATION_URL: {"elevation": [elevation]},
     }
-    return WeatherService(OpenMeteoProvider(http=_RouteHttp(routes)), log=lambda *_: None)
+    return WeatherService(
+        OpenMeteoProvider(http=_RouteHttp(routes)),
+        log=lambda *_: None,
+    )
 
 
 def test_open_meteo_weather_unknown_location():
-    service = _open_meteo_service({"current": {}}, geocoding={"results": []})
+    service = _open_meteo_service(
+        {"current": {}},
+        geocoding={"results": []},
+    )
     with patch.object(app, "weather_service", service):
         assert app.get_weather("Nowhere") is None
 
 
 def test_open_meteo_weather_request_failure():
-    service = _open_meteo_service(requests.RequestException("down"))
+    service = _open_meteo_service(
+        requests.RequestException("down")
+    )
     with patch.object(app, "weather_service", service):
         assert app.get_weather("Dehradun") is None
 
@@ -293,8 +315,12 @@ def test_open_meteo_weather_parses_response():
             "relative_humidity_2m": [75.04],
         },
     }
-    with patch.object(app, "weather_service", _open_meteo_service(payload)):
+
+    with patch.object(
+        app, "weather_service", _open_meteo_service(payload)
+    ):
         result = app.get_weather("Dehradun")
+
     assert result["precip"] == 12.3
     assert result["temp"] == 21.3
     assert result["humidity"] == 80.0
@@ -310,9 +336,18 @@ def test_open_meteo_weather_parses_response():
 
 
 def test_open_meteo_weather_unknown_condition_code():
-    payload = {"current": {"weather_code": 7}, "hourly": {}}
-    with patch.object(app, "weather_service", _open_meteo_service(payload, elevation=0)):
+    payload = {
+        "current": {"weather_code": 7},
+        "hourly": {},
+    }
+
+    with patch.object(
+        app,
+        "weather_service",
+        _open_meteo_service(payload, elevation=0),
+    ):
         result = app.get_weather("Dehradun")
+
     assert result["condition"] == "Unknown"
 
 
@@ -320,9 +355,45 @@ def test_get_weather_delegates_to_weather_service():
     sentinel = {"name": "Dehradun", "consensus": False}
     service = MagicMock()
     service.current_weather.return_value = sentinel
+
     with patch.object(app, "weather_service", service):
         assert app.get_weather("Dehradun") is sentinel
+
     service.current_weather.assert_called_once_with("Dehradun")
+
+
+def test_get_weather_preserves_unavailable_result():
+    with patch.object(
+        app.weather_service,
+        "current_weather",
+        return_value=None,
+    ):
+        assert app.get_weather("Nowhere") is None
+
+
+def test_get_forecast_delegates_to_service():
+    sentinel = [
+        {"time": "12:00", "precip": 1.2, "humidity": 90}
+    ]
+
+    with patch.object(
+        app.weather_service,
+        "forecast",
+        return_value=sentinel,
+    ) as forecast:
+        assert app.get_forecast("Dehradun") is sentinel
+
+    forecast.assert_called_once_with("Dehradun")
+
+
+def test_get_forecast_preserves_empty_result():
+    with patch.object(
+        app.weather_service,
+        "forecast",
+        return_value=[],
+    ):
+        assert app.get_forecast("Nowhere") == []
+
 
 
 def test_send_alert_without_recipients():

@@ -1,4 +1,23 @@
 from src.prediction.risk_utils import RISK_THRESHOLDS, risk_label
+from src.prediction.spatial_layer import (
+    CellBounds,
+    HistoricalEventPoint,
+    ModelScorePoint,
+    PointCoordinate,
+    ProviderObservationPoint,
+    SpatialLayerState,
+    build_spatial_layer_state,
+)
+from src.prediction.feature_contract import (
+    TABULAR_V1,
+    FeatureContractError,
+    lstm_input,
+    rainfall_sequence,
+    screen_loaded_models,
+    split_rainfall_history,
+    tabular_features,
+    tabular_features_from_weather,
+)
 from src.weather import build_weather_service
 from src.prediction.advisory_cooldown import (
     DEFAULT_COOLDOWN_MINUTES,
@@ -6,6 +25,14 @@ from src.prediction.advisory_cooldown import (
     SQLiteCooldownStore,
     cooldown_message,
     load_cooldown_minutes,
+)
+from src.prediction.recipient_validation import (
+    E164_EXAMPLE,
+    EMAIL_EXAMPLE,
+    parse_email_lines,
+    parse_optional_phone,
+    validate_email_recipients,
+    validate_phone_number,
 )
 import streamlit as st
 import numpy as np
@@ -247,6 +274,28 @@ def load_models(cache_buster=3):
 
 rf_model, lstm_model, lstm_scaler, xgb_model, stacking_model = load_models()
 
+# Check every loaded artifact against its feature contract
+# (src/prediction/feature_contract.py). An incompatible optional model is
+# disabled rather than fed misaligned inputs; the Random Forest is required.
+try:
+    _screened = screen_loaded_models(rf_model, xgb_model, stacking_model, lstm_model, lstm_scaler)
+except FeatureContractError as _contract_error:
+    st.error(
+        "The saved Random Forest model does not match the feature contract, so "
+        f"predictions cannot be made. {_contract_error}"
+    )
+    st.stop()
+else:
+    xgb_model = _screened.xgb_model
+    stacking_model = _screened.stacking_model
+    lstm_model = _screened.lstm_model
+    lstm_scaler = _screened.lstm_scaler
+    for _check in _screened.checks:
+        if _check.status != "ok":
+            print(f"[feature contract] {_check.status}: {_check.detail}")
+    for _issue in _screened.issues:
+        st.sidebar.warning(f"Model disabled: {_issue}")
+
 def calculate_confidence(rf_p, xgb_p, stack_p, lstm_p):
     preds = []
     if rf_p is not None: preds.append(rf_p)
@@ -328,14 +377,16 @@ def predict_for_watchlist(name, lat, lon, now_dt):
     base = wx["precip"]
     lag1, lag2, lag3 = 0.0, 0.0, 0.0  # No stored sequence for watchlist locations
 
-    X = pd.DataFrame(
-        [[lat, lon, base, now_dt.year, now_dt.month, now_dt.day, now_dt.hour,
-          lag1, lag2, lag3, wx["humidity"], wx["pressure"], wx["wind"],
-          wx["temp"], wx["pressure_delta"], wx["humidity_delta"]]],
-        columns=['Latitude','Longitude','precip_hour','year','month','day','hour',
-                 'rain_lag1','rain_lag2','rain_lag3','humidity','pressure','wind',
-                 'temp','pressure_delta','humidity_delta']
-    )
+    # Same shared builders as the main prediction (feature_contract.py).
+    try:
+        X = tabular_features_from_weather(
+            wx, now_dt, precip_mm=base, rain_lags_mm=(lag1, lag2, lag3),
+            latitude=lat, longitude=lon,
+        )
+        seq = rainfall_sequence(base, lag1, lag2, lag3)
+    except FeatureContractError as error:
+        st.warning(f"Skipped watchlist location {name}: {error}")
+        return None
 
     rf_p = rf_model.predict_proba(X)[0][1] * 100
 
@@ -345,8 +396,7 @@ def predict_for_watchlist(name, lat, lon, now_dt):
         xgb_p = rf_p
 
     if lstm_model is not None and lstm_scaler is not None:
-        seq = np.array([[lag3, lag2, lag1, base]])
-        seq_s = lstm_scaler.transform(seq).reshape(1, 4, 1)
+        seq_s = lstm_input(lstm_scaler, seq)
         lstm_p = lstm_model.predict(seq_s, verbose=0)[0][0] * 100
     else:
         lstm_p = None
@@ -413,18 +463,130 @@ def predict_for_watchlist(name, lat, lon, now_dt):
         "confidence_color": conf_col,
     }
 
+
+def build_spatial_map(layer_state: SpatialLayerState, show_events: bool = False):
+    """Build a Folium map from separated spatial layers without synthetic heatmaps."""
+    obs = layer_state.selected_observation
+    score = layer_state.model_score
+    mc = {"SEVERE": "red", "HIGH": "orange", "MODERATE": "gold", "LOW": "green"}[score.risk_band]
+    m = folium.Map([obs.latitude, obs.longitude], zoom_start=9, tiles="CartoDB positron")
+
+    if layer_state.overlay is not None:
+        overlay = layer_state.overlay
+        grid_group = folium.FeatureGroup(name=f"Spatial Grid ({overlay.record_kind})")
+        if isinstance(overlay.records[0].geometry, PointCoordinate):
+            heat_points = [
+                [rec.geometry.lat, rec.geometry.lon, rec.value]
+                for rec in overlay.records
+            ]
+            HeatMap(
+                heat_points,
+                radius=24,
+                blur=15,
+                max_zoom=13,
+                min_opacity=0.30,
+            ).add_to(grid_group)
+        else:
+            values = [rec.value for rec in overlay.records]
+            v_min, v_max = min(values), max(values)
+            span = (v_max - v_min) if v_max > v_min else 1.0
+            for rec in overlay.records:
+                bounds = rec.geometry
+                norm = (rec.value - v_min) / span
+                color = "#dc2626" if norm >= 0.75 else ("#d97706" if norm >= 0.4 else "#2563eb")
+                folium.Rectangle(
+                    bounds=[[bounds.south, bounds.west], [bounds.north, bounds.east]],
+                    color=color,
+                    weight=1,
+                    fill=True,
+                    fill_color=color,
+                    fill_opacity=0.35,
+                    tooltip=f"{rec.value:.2f} {overlay.unit} ({overlay.source})",
+                ).add_to(grid_group)
+        grid_group.add_to(m)
+
+    if show_events and layer_state.historical_events:
+        hist_group = folium.FeatureGroup(name="Historical Event Observations")
+        for ev in layer_state.historical_events:
+            popup_html = (
+                f"<b>Historical Event</b><br>"
+                f"<b>Date:</b> {ev.date}<br>"
+                f"<b>Precip:</b> {ev.precipitation_mm:.1f} mm<br>"
+                f"<b>Source:</b> {ev.source}"
+            )
+            folium.CircleMarker(
+                location=[ev.latitude, ev.longitude],
+                radius=4,
+                color="#dc2626",
+                fill=True,
+                fill_color="#dc2626",
+                fill_opacity=0.6,
+                weight=1,
+                popup=folium.Popup(popup_html, max_width=220),
+            ).add_to(hist_group)
+        hist_group.add_to(m)
+
+    point_group = folium.FeatureGroup(name="Selected Location (Observation & Point Score)")
+    popup = f"""
+    <div style="font-family:sans-serif;padding:6px;min-width:210px;">
+        <b style="font-size:13px;">{obs.location_name}</b><br>
+        <div style="margin-top:4px;font-size:11px;color:#475569;">
+            <b>Model-Derived Point Score (Advisory Only):</b><br>
+            <span style="color:{risk_color(score.risk_score)};font-weight:700;font-size:14px;">
+                {score.risk_score:.1f}/100 ({score.risk_band})
+            </span>
+        </div>
+        <hr style="margin:6px 0;border-color:#e2e8f0;">
+        <div style="font-size:11px;color:#334155;">
+            <b>Provider Observation ({obs.provider}):</b><br>
+            🌧 {obs.precipitation_mm:.1f} mm &nbsp; 💧 {obs.humidity_pct}%<br>
+            🌡 {obs.temperature_c:.1f}°C &nbsp; 🏔 {obs.elevation_m:.0f} m
+        </div>
+    </div>
+    """
+    folium.CircleMarker(
+        [obs.latitude, obs.longitude],
+        radius=10,
+        color="white",
+        fill=True,
+        fill_color=mc,
+        fill_opacity=1,
+        weight=3,
+        popup=folium.Popup(popup, max_width=240),
+        tooltip=f"{obs.location_name} — point score {score.risk_score:.0f}/100 ({score.risk_band}, advisory only)",
+    ).add_to(point_group)
+    point_group.add_to(m)
+
+    folium.LayerControl(collapsed=True).add_to(m)
+
+    m.get_root().html.add_child(folium.Element("""
+    <div style="position:fixed;bottom:20px;right:20px;z-index:9999;
+                background:#fff;border:1px solid #e2e8f0;border-radius:10px;
+                padding:10px 14px;font-family:sans-serif;font-size:12px;
+                box-shadow:0 2px 8px rgba(0,0,0,0.1);">
+        <b>Point Score Band (Advisory Only)</b><br>
+        <span style="color:#16a34a;">●</span> LOW (0–40)<br>
+        <span style="color:#d97706;">●</span> MODERATE (&gt;40–65)<br>
+        <span style="color:#ea580c;">●</span> HIGH (&gt;65–85)<br>
+        <span style="color:#dc2626;">●</span> SEVERE (&gt;85–100)
+    </div>
+    """))
+    return m
+
 def send_alert(subject, body, recipients):
-    if not recipients:
-        return False, "Add at least one email recipient before sending an advisory."
+    try:
+        valid_recipients = validate_email_recipients(recipients)
+    except ValueError as exc:
+        return False, str(exc)
     try:
         srv = smtplib.SMTP("smtp.gmail.com", 587)
         srv.starttls(); srv.login(SENDER_EMAIL, SENDER_PASS)
-        for to in recipients:
+        for to in valid_recipients:
             msg = MIMEMultipart()
             msg["Subject"] = subject; msg["From"] = SENDER_EMAIL; msg["To"] = to
             msg.attach(MIMEText(body, "plain")); srv.send_message(msg)
         srv.quit()
-        return True, f"Sent to {len(recipients)} recipient(s)"
+        return True, f"Sent to {len(valid_recipients)} recipient(s)"
     except Exception as e: return False, str(e)
 
 from twilio.rest import Client
@@ -437,12 +599,16 @@ TWILIO_PHONE = os.getenv("TWILIO_PHONE")
 
 def send_sms_alert(message, to_number):
     try:
+        normalized_number = validate_phone_number(to_number)
+    except ValueError as exc:
+        return False, str(exc)
+    try:
         client = Client(TWILIO_SID, TWILIO_AUTH)
         
         msg = client.messages.create(
             body=message,
             from_=TWILIO_PHONE,
-            to=to_number
+            to=normalized_number
         )
         
         return True, "SMS Sent"
@@ -485,10 +651,21 @@ def render_manual_advisory_send(entry_key, button_label, subject, body, location
         st.warning(ADVISORY_COOLDOWN_CONFIG_ERROR)
 
     channels = []
+    validation_errors = []
     if email_recipients:
-        channels.append(("email", "Email", lambda: send_alert(subject, body, email_recipients)))
+        try:
+            validated_emails = validate_email_recipients(email_recipients)
+        except ValueError as exc:
+            validation_errors.append(("Email", str(exc)))
+        else:
+            channels.append(("email", "Email", lambda: send_alert(subject, body, validated_emails)))
     if sms_to:
-        channels.append(("sms", "SMS", lambda: send_sms_alert(body, sms_to)))
+        try:
+            validated_sms = validate_phone_number(sms_to)
+        except ValueError as exc:
+            validation_errors.append(("SMS", str(exc)))
+        else:
+            channels.append(("sms", "SMS", lambda: send_sms_alert(body, validated_sms)))
 
     # Show the cooldown before the user clicks, and offer a deliberate
     # override: it needs its own checkbox and is reset after every use.
@@ -511,9 +688,12 @@ def render_manual_advisory_send(entry_key, button_label, subject, body, location
     if not st.button(button_label, key=f"{entry_key}_send",
                      use_container_width=use_container_width):
         return
-    if not channels:
+    if not channels and not validation_errors:
         st.warning("Configure an email recipient or SMS number before sending.")
         return
+
+    for label, err_message in validation_errors:
+        st.error(f"{label}: {err_message}")
 
     for channel, label, send_fn in channels:
         outcome = service.send(location, channel, severity, send_fn, override=override)
@@ -619,13 +799,29 @@ with st.sidebar:
         city = ""; auto_refresh = False
 
     slabel("Optional advisory email recipients")
-    emails_raw = st.text_area("Emails Input", "",
-                              label_visibility="collapsed", height=72)
+    emails_raw = st.text_area(
+        "Emails Input",
+        "",
+        placeholder=f"One address per line, e.g. {EMAIL_EXAMPLE}",
+        label_visibility="collapsed",
+        height=72,
+    )
+    valid_recipients, email_input_errors = parse_email_lines(emails_raw)
     recipients = [e.strip() for e in emails_raw.splitlines() if e.strip()]
+    if email_input_errors:
+        st.error("Email recipients: " + " ".join(email_input_errors))
 
     slabel("Optional advisory SMS recipient")
-    sms_raw = st.text_input("SMS Input", "", label_visibility="collapsed")
-    sms_number = sms_raw.strip() if sms_raw else None
+    sms_raw = st.text_input(
+        "SMS Input",
+        "",
+        placeholder=f"International E.164, e.g. {E164_EXAMPLE}",
+        label_visibility="collapsed",
+    )
+    _normalized_sms, sms_input_error = parse_optional_phone(sms_raw)
+    sms_number = sms_raw.strip() if sms_raw and sms_raw.strip() else None
+    if sms_input_error:
+        st.error(f"SMS recipient: {sms_input_error}")
 
     st.caption("Model-score thresholds never dispatch notifications automatically.")
 
@@ -804,13 +1000,16 @@ else:
 # INFERENCE (FIXED)
 # ═══════════════════════════════════════════════════════════
 
-base = history[-1] if len(history)>=1 else 0
-lag1 = history[-2] if len(history)>=2 else 0
-lag2 = history[-3] if len(history)>=3 else 0
-lag3 = history[-4] if len(history)>=4 else 0
+base, lag1, lag2, lag3 = split_rainfall_history(history)
 
-X_rf = pd.DataFrame([[wx["lat"], wx["lon"], base, now.year, now.month, now.day, now.hour, lag1, lag2, lag3, wx["humidity"], wx["pressure"], wx["wind"], wx["temp"], wx["pressure_delta"], wx["humidity_delta"]]],
-               columns=['Latitude', 'Longitude', 'precip_hour', 'year', 'month', 'day', 'hour', 'rain_lag1', 'rain_lag2', 'rain_lag3', 'humidity', 'pressure', 'wind', 'temp', 'pressure_delta', 'humidity_delta'])
+# Model inputs come only from the shared feature-contract builders, which
+# validate names, order, types, units/ranges and missing values.
+try:
+    X_rf = tabular_features_from_weather(wx, now, precip_mm=base, rain_lags_mm=(lag1, lag2, lag3))
+    rain_seq = rainfall_sequence(base, lag1, lag2, lag3)
+except FeatureContractError as _input_error:
+    st.error(f"Weather inputs for {location_name} are outside the model's feature contract: {_input_error}")
+    st.stop()
 
 # -------------------------------
 # ML Prediction (Ensemble Engine)
@@ -825,9 +1024,7 @@ else:
 
 if lstm_model is not None and lstm_scaler is not None:
     # Prepare data for LSTM: shape (1, 4, 1) in temporal order
-    lstm_inputs = np.array([[lag3, lag2, lag1, base]])
-    lstm_scaled = lstm_scaler.transform(lstm_inputs)
-    lstm_3d = lstm_scaled.reshape(1, 4, 1)
+    lstm_3d = lstm_input(lstm_scaler, rain_seq)
     lstm_raw_prob = lstm_model.predict(lstm_3d, verbose=0)[0][0] * 100
 
 if stacking_model is not None:
@@ -874,13 +1071,23 @@ if is_live and forecast and stacking_model is not None:
     for i, f_hr in enumerate(forecast[:12]):
         f_precip = f_hr.get("precip", 0)
         f_humid = f_hr.get("humidity", wx["humidity"])
-        future_X = pd.DataFrame([[wx["lat"], wx["lon"], f_precip, now.year, now.month, now.day, now.hour+i+1, base, lag1, lag2, f_humid, wx["pressure"]-2, wx["wind"], wx["temp"], -2.0, 5.0]],
-               columns=['Latitude', 'Longitude', 'precip_hour', 'year', 'month', 'day', 'hour', 'rain_lag1', 'rain_lag2', 'rain_lag3', 'humidity', 'pressure', 'wind', 'temp', 'pressure_delta', 'humidity_delta'])
-        
+        # The forecast hour's date parts come from a real timestamp, so the
+        # hour stays in 0-23 (previously now.hour+i+1 could reach 34).
+        f_when = now + timedelta(hours=i + 1)
+        try:
+            future_X = tabular_features(
+                latitude=wx["lat"], longitude=wx["lon"], precip_mm=f_precip, when=f_when,
+                rain_lags_mm=(base, lag1, lag2), humidity_pct=f_humid,
+                pressure_hpa=wx["pressure"] - 2, wind_ms=wx["wind"], temp_c=wx["temp"],
+                pressure_delta_hpa=-2.0, humidity_delta_pct=5.0,
+            )
+            f_seq = rainfall_sequence(f_precip, base, lag1, lag2)
+        except FeatureContractError as _forecast_error:
+            print(f"[feature contract] lead-time scan stopped at forecast hour {i + 1}: {_forecast_error}")
+            break
+
         if lstm_model is not None and lstm_scaler is not None:
-            f_lstm_inputs = np.array([[lag2, lag1, base, f_precip]])
-            f_lstm_scaled = lstm_scaler.transform(f_lstm_inputs)
-            f_lstm_3d = f_lstm_scaled.reshape(1, 4, 1)
+            f_lstm_3d = lstm_input(lstm_scaler, f_seq)
             f_lstm_prob = lstm_model.predict(f_lstm_3d, verbose=0)[0][0]
         else:
             f_lstm_prob = rf_model.predict_proba(future_X)[0][1]
@@ -1142,7 +1349,7 @@ with tab1:
         st.markdown(f"""
         <div style="font-size:0.8rem;color:#64748b;padding-top:0.5rem;">
             📧 Manual advisory delivery &nbsp;·&nbsp;
-            Recipients: <b style="color:#0f172a;">{len(recipients)}</b> &nbsp;·&nbsp;
+            Recipients: <b style="color:#0f172a;">{len(valid_recipients)}</b> &nbsp;·&nbsp;
             Current model index: <b style="color:{risk_color(probability)};">{probability:.1f}/100</b>
             &nbsp;·&nbsp; model score only; manual advisory sending is separate
         </div>
@@ -1327,7 +1534,7 @@ with tab1:
                         st.rerun()
 
 # ══════════════════════════════════════════════════════
-# TAB 2 — MAP  (GIS Heatmap)
+# TAB 2 — MAP  (Provenance-Aware Spatial Layer)
 # ══════════════════════════════════════════════════════
 with tab2:
     hist_df = load_historical_cloudbursts()
@@ -1341,88 +1548,70 @@ with tab2:
         with col4:
             st.markdown(f"<div style='font-size:0.8rem; color:#64748b; margin-top:5px;'><b>Avg Precip:</b> {hist_df['Precipitation'].mean():.1f} mm</div>", unsafe_allow_html=True)
 
-    mc = {"SEVERE":"red","HIGH":"orange","MODERATE":"gold","LOW":"green"}[risk_label(probability)]
-    m  = folium.Map([wx["lat"],wx["lon"]], zoom_start=9, tiles="CartoDB positron")
+    if is_live:
+        provider_label = weather_service.primary_provider
+        if wx.get("consensus"):
+            provider_label = f"{provider_label} + Open-Meteo (80/20 consensus)"
+        observed_at_label = now.isoformat(timespec="minutes")
+    else:
+        provider_label = "Preset Scenario"
+        observed_at_label = None
 
-    # ── GIS Heatmap Layer ──────────────────────────────────────
-    heat_data = []
-    grid_step = 0.05
-    grid_range = 8
-    prob_norm = probability / 100.0
-    for di in range(-grid_range, grid_range + 1):
-        for dj in range(-grid_range, grid_range + 1):
-            lat_pt = wx["lat"] + di * grid_step
-            lon_pt = wx["lon"] + dj * grid_step
-            dist_sq = di * di + dj * dj
-            falloff = np.exp(-dist_sq / (2 * (grid_range * 0.45) ** 2))
-            elev_bonus = 0.08 if (1000 <= wx.get("elevation", 0) <= 3000) else 0.0
-            intensity = float(np.clip(prob_norm * falloff + elev_bonus * falloff, 0.0, 1.0))
-            if intensity > 0.04:
-                heat_data.append([lat_pt, lon_pt, intensity])
-
-    HeatMap(
-        heat_data,
-        radius=28,
-        blur=18,
-        max_zoom=13,
-        min_opacity=0.30,
-        gradient={
-            "0.0":  "#0f172a",
-            "0.25": "#1e40af",
-            "0.45": "#059669",
-            "0.60": "#d97706",
-            "0.75": "#ea580c",
-            "1.0":  "#dc2626",
-        },
-    ).add_to(m)
-
-    # Historical Data Layers
+    selected_obs = ProviderObservationPoint(
+        latitude=wx["lat"],
+        longitude=wx["lon"],
+        location_name=location_name,
+        provider=provider_label,
+        precipitation_mm=float(wx["precip"]),
+        temperature_c=float(wx["temp"]),
+        humidity_pct=float(wx["humidity"]),
+        pressure_hpa=float(wx["pressure"]),
+        elevation_m=float(wx.get("elevation", 0) or 0),
+        observed_at=observed_at_label,
+    )
+    model_point = ModelScorePoint(
+        latitude=wx["lat"],
+        longitude=wx["lon"],
+        location_name=location_name,
+        risk_score=float(probability),
+        risk_band=risk_label(probability),
+        is_advisory_only=True,
+    )
+    hist_points = []
     if not hist_df.empty:
-        if show_events:
-            for idx, row in hist_df.iterrows():
-                popup_html = f"<b>Date:</b> {row.get('Date', 'N/A')}<br><b>Precip:</b> {row['Precipitation']:.1f} mm"
-                folium.CircleMarker(
-                    location=[row['Latitude'], row['Longitude']],
-                    radius=4,
-                    color="#dc2626",
-                    fill=True,
-                    fill_color="#dc2626",
-                    fill_opacity=0.6,
-                    weight=1,
-                    popup=folium.Popup(popup_html, max_width=200)
-                ).add_to(m)
+        for _, row in hist_df.iterrows():
+            hist_points.append(
+                HistoricalEventPoint(
+                    latitude=float(row["Latitude"]),
+                    longitude=float(row["Longitude"]),
+                    date=str(row.get("Date", "N/A")),
+                    precipitation_mm=float(row["Precipitation"]),
+                )
+            )
 
-    folium.Circle([wx["lat"],wx["lon"]], radius=12000, color=mc,
-                  fill=True, fill_opacity=0.08, weight=1.5).add_to(m)
-    folium.Circle([wx["lat"],wx["lon"]], radius=5000, color=mc,
-                  fill=True, fill_opacity=0.18, weight=0).add_to(m)
+    spatial_state = build_spatial_layer_state(
+        selected_observation=selected_obs,
+        model_score=model_point,
+        historical_events=hist_points,
+        raw_grid_records=st.session_state.get("spatial_grid_records"),
+    )
 
-    popup = f"""
-    <div style="font-family:sans-serif;padding:6px;min-width:180px;">
-        <b style="font-size:13px;">{location_name}</b><br>
-        <span style="color:{risk_color(probability)};font-weight:700;font-size:15px;">{probability:.1f}/100 model risk index</span>
-        <hr style="margin:5px 0;border-color:#e2e8f0;">
-        🌧 {wx['precip']:.1f} mm &nbsp; 💧 {wx['humidity']}%<br>
-        🌡 {wx['temp']:.1f}°C &nbsp; 🏔 {wx['elevation']:.0f} m
-    </div>
-    """
-    folium.CircleMarker([wx["lat"],wx["lon"]], radius=10, color="white",
-                        fill=True, fill_color=mc, fill_opacity=1, weight=3,
-                        popup=folium.Popup(popup, max_width=220),
-                        tooltip=f"{location_name} — model risk index {probability:.0f}/100").add_to(m)
+    if spatial_state.overlay is not None:
+        ov = spatial_state.overlay
+        st.info(
+            f"**Data-Backed Spatial Overlay ({ov.record_kind})** · "
+            f"**Source:** {ov.source} · **Timestamp:** {ov.timestamp} · "
+            f"**Unit:** {ov.unit} · **Spatial Resolution:** {ov.spatial_resolution} · "
+            f"**Status:** Advisory-only (not an official warning)."
+        )
+    else:
+        st.info(
+            f"**Point-Only View (Advisory Only):** No validated grid-level spatial observations "
+            f"or independent spatial predictions are currently available ({spatial_state.overlay_status_reason}). "
+            f"Showing the selected-location point marker and optional historical event markers only."
+        )
 
-    m.get_root().html.add_child(folium.Element(f"""
-    <div style="position:fixed;bottom:20px;right:20px;z-index:9999;
-                background:#fff;border:1px solid #e2e8f0;border-radius:10px;
-                padding:10px 14px;font-family:sans-serif;font-size:12px;
-                box-shadow:0 2px 8px rgba(0,0,0,0.1);">
-        <b>Risk Level</b><br>
-        <span style="color:#059669;">●</span> Safe (&lt;50%)<br>
-        <span style="color:#d97706;">●</span> Monitor (50–75%)<br>
-        <span style="color:#dc2626;">●</span> Danger (&gt;75%)
-    </div>
-    """))
-
+    m = build_spatial_map(spatial_state, show_events=show_events)
     st_folium(m, width=None, height=460)
     st.markdown(f"""
     <div style="text-align:center;margin-top:0.5rem;">
@@ -1549,8 +1738,10 @@ with tab3:
 # TAB 4 — FEATURE IMPORTANCE
 # ══════════════════════════════════════════════════════
 with tab4:
-    FEATURE_NAMES_RF = ['Latitude', 'Longitude', 'Precip (1hr)', 'Year', 'Month', 'Day', 'Hour', 'Lag 1hr', 'Lag 2hr', 'Lag 3hr', 'Humidity', 'Pressure', 'Wind', 'Temp', 'Pressure Drop', 'Humidity Spike']
-    fvals = [wx["lat"], wx["lon"], base, now.year, now.month, now.day, now.hour, lag1, lag2, lag3, wx["humidity"], wx["pressure"], wx["wind"], wx["temp"], wx["pressure_delta"], wx["humidity_delta"]]
+    # Display names and values follow the contract order, which the loaded
+    # Random Forest was checked against, so they line up with its importances.
+    FEATURE_NAMES_RF = TABULAR_V1.labels
+    fvals = X_rf.iloc[0].tolist()
     
     try: 
         importances = rf_model.feature_importances_

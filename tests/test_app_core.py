@@ -148,22 +148,7 @@ dotenv.load_dotenv = _noop
 sys.modules["dotenv"] = dotenv
 
 
-# Requests stub
-requests = types.ModuleType("requests")
-
-
-class RequestException(Exception):
-    pass
-
-
-def _requests_get(*args, **kwargs):
-    raise RequestException()
-
-
-requests.RequestException = RequestException
-requests.get = _requests_get
-sys.modules["requests"] = requests
-
+# Use the real requests module; weather tests inject their HTTP clients.
 
 # Twilio stubs
 twilio = types.ModuleType("twilio")
@@ -211,86 +196,29 @@ def test_calculate_confidence_partial_agreement():
 
     
 
-def _json_response(payload):
-    response = MagicMock()
-    response.raise_for_status.return_value = None
-    response.json.return_value = payload
-    return response
-
-
-def test_open_meteo_weather_unknown_location():
-    with patch.object(app, "open_meteo_location", return_value=None):
-        assert app.get_open_meteo_weather("Nowhere") is None
-
-
-def test_open_meteo_weather_request_failure():
-    location = {"lat": 30.27, "lon": 78.0, "name": "Dehradun", "country": "India"}
-    with patch.object(app, "open_meteo_location", return_value=location):
-        with patch.object(app.requests, "get", side_effect=app.requests.RequestException("down")):
-            assert app.get_open_meteo_weather("Dehradun") is None
-
-
-def test_open_meteo_weather_empty_current():
-    location = {"lat": 30.27, "lon": 78.0, "name": "Dehradun", "country": "India"}
-    with patch.object(app, "open_meteo_location", return_value=location):
-        with patch.object(app.requests, "get", return_value=_json_response({"current": {}})):
-            assert app.get_open_meteo_weather("Dehradun") is None
-
-
-def test_open_meteo_weather_parses_response():
-    location = {"lat": 30.27, "lon": 78.0, "name": "Dehradun", "country": "India"}
-    payload = {
-        "current": {
-            "temperature_2m": 21.26,
-            "relative_humidity_2m": 80.04,
-            "precipitation": 12.3,
-            "surface_pressure": 1005.26,
-            "wind_speed_10m": 36.0,
-            "weather_code": 65,
-            "cloud_cover": 90,
-            "visibility": 5500,
-        },
-        "hourly": {
-            "surface_pressure": [1008.26],
-            "relative_humidity_2m": [75.04],
-        },
-    }
-    with patch.object(app, "open_meteo_location", return_value=location):
-        with patch.object(app, "get_elevation", return_value=640):
-            with patch.object(app.requests, "get", return_value=_json_response(payload)):
-                result = app.get_open_meteo_weather("Dehradun")
-    assert result["precip"] == 12.3
-    assert result["temp"] == 21.3
-    assert result["humidity"] == 80.0
-    assert result["pressure"] == 1005.3
-    assert result["wind"] == 10.0
-    assert result["vis"] == 5.5
-    assert result["pressure_delta"] == -3.0
-    assert result["humidity_delta"] == 5.0
-    assert result["condition"] == "Heavy rain"
-    assert result["name"] == "Dehradun"
-    assert result["elevation"] == 640
-    assert result["consensus"] is False
-
-
-def test_open_meteo_weather_unknown_condition_code():
-    location = {"lat": 30.27, "lon": 78.0, "name": "Dehradun", "country": "India"}
-    payload = {"current": {"weather_code": 7}, "hourly": {}}
-    with patch.object(app, "open_meteo_location", return_value=location):
-        with patch.object(app, "get_elevation", return_value=0):
-            with patch.object(app.requests, "get", return_value=_json_response(payload)):
-                result = app.get_open_meteo_weather("Dehradun")
-    assert result["condition"] == "Unknown"
-
-
-def test_get_weather_falls_back_without_api_key():
+def test_get_weather_delegates_to_service():
     sentinel = {"name": "Dehradun", "consensus": False}
-    with patch.object(app, "has_weatherapi_key", return_value=False):
-        with patch.object(app, "get_open_meteo_weather", return_value=sentinel) as fallback:
-            assert app.get_weather("Dehradun") is sentinel
-    fallback.assert_called_once_with("Dehradun")
+    with patch.object(app.weather_service, "current_weather", return_value=sentinel) as current:
+        assert app.get_weather("Dehradun") is sentinel
+    current.assert_called_once_with("Dehradun")
 
-    
+
+def test_get_weather_preserves_unavailable_result():
+    with patch.object(app.weather_service, "current_weather", return_value=None):
+        assert app.get_weather("Nowhere") is None
+
+
+def test_get_forecast_delegates_to_service():
+    sentinel = [{"time": "12:00", "precip": 1.2, "humidity": 90}]
+    with patch.object(app.weather_service, "forecast", return_value=sentinel) as forecast:
+        assert app.get_forecast("Dehradun") is sentinel
+    forecast.assert_called_once_with("Dehradun")
+
+
+def test_get_forecast_preserves_empty_result():
+    with patch.object(app.weather_service, "forecast", return_value=[]):
+        assert app.get_forecast("Nowhere") == []
+
 
 def test_send_alert_without_recipients():
     with patch.object(app.smtplib, "SMTP") as smtp:

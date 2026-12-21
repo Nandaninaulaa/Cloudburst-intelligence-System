@@ -128,6 +128,13 @@ sys.modules["matplotlib.pyplot"] = matplotlib_pyplot
 
 # Folium stubs
 folium = types.ModuleType("folium")
+folium.Map = MagicMock()
+folium.FeatureGroup = MagicMock()
+folium.CircleMarker = MagicMock()
+folium.Rectangle = MagicMock()
+folium.LayerControl = MagicMock()
+folium.Popup = MagicMock()
+folium.Element = MagicMock()
 folium_plugins = types.ModuleType("folium.plugins")
 folium_plugins.HeatMap = MagicMock()
 folium_plugins.HeatMapWithTime = MagicMock()
@@ -436,4 +443,192 @@ def test_render_manual_advisory_send_blocks_invalid_recipients_with_field_errors
     assert errors[0].startswith("Email:")
     assert errors[1].startswith("SMS:")
 
+
+def test_build_spatial_map_no_fake_heatmap_for_lone_point():
+    from src.prediction.spatial_layer import (
+        ModelScorePoint,
+        ProviderObservationPoint,
+        build_spatial_layer_state,
+    )
+
+    folium_plugins.HeatMap.reset_mock()
+    obs = ProviderObservationPoint(
+        latitude=30.7346,
+        longitude=79.0669,
+        location_name="Kedarnath, Uttarakhand",
+        provider="Open-Meteo",
+        precipitation_mm=180.0,
+        temperature_c=10.0,
+        humidity_pct=98.0,
+        pressure_hpa=995.0,
+        elevation_m=3583.0,
+    )
+    score = ModelScorePoint(
+        latitude=30.7346,
+        longitude=79.0669,
+        location_name="Kedarnath, Uttarakhand",
+        risk_score=92.0,
+        risk_band="SEVERE",
+    )
+    state = build_spatial_layer_state(selected_observation=obs, model_score=score)
+    app.build_spatial_map(state, show_events=False)
+    folium_plugins.HeatMap.assert_not_called()
+
+
+def test_build_spatial_map_renders_heatmap_only_with_valid_overlay():
+    from src.prediction.spatial_layer import (
+        ModelScorePoint,
+        ProviderObservationPoint,
+        build_spatial_layer_state,
+    )
+
+    folium_plugins.HeatMap.reset_mock()
+    obs = ProviderObservationPoint(
+        latitude=30.05,
+        longitude=79.05,
+        location_name="Chamoli",
+        provider="Open-Meteo",
+        precipitation_mm=20.0,
+        temperature_c=15.0,
+        humidity_pct=85.0,
+        pressure_hpa=1004.0,
+        elevation_m=1500.0,
+    )
+    score = ModelScorePoint(
+        latitude=30.05,
+        longitude=79.05,
+        location_name="Chamoli",
+        risk_score=55.0,
+        risk_band="MODERATE",
+    )
+    grid = [
+        {
+            "lat": lat,
+            "lon": lon,
+            "value": val,
+            "unit": "mm/hr",
+            "timestamp": "2026-12-07T10:00:00Z",
+            "source": "GPM IMERG",
+            "spatial_resolution": "0.1 deg",
+            "record_kind": "grid_observation",
+        }
+        for lat, lon, val in [
+            (30.0, 79.0, 10.0),
+            (30.0, 79.1, 15.0),
+            (30.1, 79.0, 20.0),
+            (30.1, 79.1, 25.0),
+        ]
+    ]
+    state = build_spatial_layer_state(
+        selected_observation=obs,
+        model_score=score,
+        raw_grid_records=grid,
+    )
+    app.build_spatial_map(state, show_events=False)
+    folium_plugins.HeatMap.assert_called_once()
+
+
+def test_build_spatial_map_historical_markers_toggle():
+    from src.prediction.spatial_layer import (
+        HistoricalEventPoint,
+        ModelScorePoint,
+        ProviderObservationPoint,
+        build_spatial_layer_state,
+    )
+
+    obs = ProviderObservationPoint(
+        latitude=30.7346,
+        longitude=79.0669,
+        location_name="Kedarnath, Uttarakhand",
+        provider="Open-Meteo",
+        precipitation_mm=180.0,
+        temperature_c=10.0,
+        humidity_pct=98.0,
+        pressure_hpa=995.0,
+        elevation_m=3583.0,
+    )
+    score = ModelScorePoint(
+        latitude=30.7346,
+        longitude=79.0669,
+        location_name="Kedarnath, Uttarakhand",
+        risk_score=92.0,
+        risk_band="SEVERE",
+    )
+    hist = [
+        HistoricalEventPoint(latitude=30.70, longitude=79.05, date="2013-06-16", precipitation_mm=180.0),
+        HistoricalEventPoint(latitude=30.75, longitude=79.10, date="2013-06-17", precipitation_mm=160.0),
+    ]
+    state = build_spatial_layer_state(
+        selected_observation=obs,
+        model_score=score,
+        historical_events=hist,
+    )
+
+    folium.CircleMarker.reset_mock()
+    folium_plugins.HeatMap.reset_mock()
+    app.build_spatial_map(state, show_events=False)
+    assert folium.CircleMarker.call_count == 1
+    folium_plugins.HeatMap.assert_not_called()
+
+    folium.CircleMarker.reset_mock()
+    folium_plugins.HeatMap.reset_mock()
+    app.build_spatial_map(state, show_events=True)
+    assert folium.CircleMarker.call_count == 3
+    folium_plugins.HeatMap.assert_not_called()
+
+
+def test_build_spatial_map_cell_bounds_uses_rectangles_without_heatmap():
+    from src.prediction.spatial_layer import (
+        CellBounds,
+        ModelScorePoint,
+        ProviderObservationPoint,
+        SpatialRecord,
+        build_spatial_layer_state,
+    )
+
+    obs = ProviderObservationPoint(
+        latitude=30.10,
+        longitude=79.10,
+        location_name="Chamoli",
+        provider="Open-Meteo",
+        precipitation_mm=25.0,
+        temperature_c=14.0,
+        humidity_pct=88.0,
+        pressure_hpa=1002.0,
+        elevation_m=1600.0,
+    )
+    score = ModelScorePoint(
+        latitude=30.10,
+        longitude=79.10,
+        location_name="Chamoli",
+        risk_score=60.0,
+        risk_band="MODERATE",
+    )
+    cells = [
+        SpatialRecord(
+            geometry=CellBounds(south=s, west=w, north=n, east=e),
+            value=val,
+            unit="0-100 risk index",
+            timestamp="2026-12-07T10:00:00Z",
+            source="Independent Gridded Forecast",
+            spatial_resolution="0.1 deg",
+            record_kind="grid_prediction",
+        )
+        for s, w, n, e, val in [
+            (30.0, 79.0, 30.1, 79.1, 40.0),
+            (30.0, 79.1, 30.1, 79.2, 55.0),
+            (30.1, 79.0, 30.2, 79.1, 70.0),
+            (30.1, 79.1, 30.2, 79.2, 85.0),
+        ]
+    ]
+    state = build_spatial_layer_state(
+        selected_observation=obs,
+        model_score=score,
+        raw_grid_records=cells,
+    )
+    folium.Rectangle.reset_mock()
+    folium_plugins.HeatMap.reset_mock()
+    app.build_spatial_map(state, show_events=False)
+    assert folium.Rectangle.call_count == 4
+    folium_plugins.HeatMap.assert_not_called()
     

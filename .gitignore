@@ -25,3 +25,6 @@ data/*.csv
 
 # Runtime state (manual advisory cooldown store)
 data/advisory_cooldown.sqlite3
+
+# Offline sensitivity experiment outputs (generated, not versioned)
+/artifacts/model_stress*/

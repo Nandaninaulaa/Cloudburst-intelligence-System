@@ -26,6 +26,12 @@ from src.prediction.advisory_cooldown import (
     cooldown_message,
     load_cooldown_minutes,
 )
+from src.prediction.advisory_outbox import (
+    AdvisoryOutboxService,
+    SQLiteOutboxStore,
+    UncertainDeliveryError,
+    compute_payload_hash,
+)
 from src.prediction.recipient_validation import (
     E164_EXAMPLE,
     EMAIL_EXAMPLE,
@@ -573,7 +579,7 @@ def build_spatial_map(layer_state: SpatialLayerState, show_events: bool = False)
     """))
     return m
 
-def send_alert(subject, body, recipients):
+def send_alert(subject, body, recipients, raise_uncertain=False):
     try:
         valid_recipients = validate_email_recipients(recipients)
     except ValueError as exc:
@@ -587,7 +593,10 @@ def send_alert(subject, body, recipients):
             msg.attach(MIMEText(body, "plain")); srv.send_message(msg)
         srv.quit()
         return True, f"Sent to {len(valid_recipients)} recipient(s)"
-    except Exception as e: return False, str(e)
+    except Exception as e:
+        if raise_uncertain and isinstance(e, (TimeoutError, smtplib.SMTPServerDisconnected)):
+            raise UncertainDeliveryError(str(e)) from e
+        return False, str(e)
 
 from twilio.rest import Client
 
@@ -597,7 +606,7 @@ TWILIO_AUTH = os.getenv("TWILIO_AUTH")
 TWILIO_PHONE = os.getenv("TWILIO_PHONE")
    # Twilio number
 
-def send_sms_alert(message, to_number):
+def send_sms_alert(message, to_number, raise_uncertain=False):
     try:
         normalized_number = validate_phone_number(to_number)
     except ValueError as exc:
@@ -613,17 +622,24 @@ def send_sms_alert(message, to_number):
         
         return True, "SMS Sent"
     except Exception as e:
+        if raise_uncertain and isinstance(e, TimeoutError):
+            raise UncertainDeliveryError(str(e)) from e
         return False, str(e)
 
 # ═══════════════════════════════════════════════════════════
-# MANUAL ADVISORY COOLDOWN
-# Every manual send action goes through one shared service, backed by a
-# SQLite file so the cooldown survives reruns, refreshes and restarts.
-# Nothing here sends automatically; a send always starts with a button click.
+# MANUAL ADVISORY COOLDOWN & OUTBOX
+# Every manual send action goes through one shared outbox + cooldown service,
+# backed by SQLite files so approvals, attempts and cooldowns survive reruns
+# and restarts. Nothing here sends automatically; a send always starts with
+# explicit approval of the exact message and recipients plus a button click.
 # ═══════════════════════════════════════════════════════════
 ADVISORY_COOLDOWN_DB = os.getenv(
     "ADVISORY_COOLDOWN_DB",
     str(BASE_DIR.parent.parent / "data" / "advisory_cooldown.sqlite3"),
+)
+ADVISORY_OUTBOX_DB = os.getenv(
+    "ADVISORY_OUTBOX_DB",
+    str(BASE_DIR.parent.parent / "data" / "advisory_outbox.sqlite3"),
 )
 try:
     ADVISORY_COOLDOWN_MINUTES = load_cooldown_minutes(os.environ)
@@ -638,13 +654,19 @@ def get_advisory_cooldown_service(db_path, minutes):
     return AdvisoryCooldownService(SQLiteCooldownStore(db_path), timedelta(minutes=minutes))
 
 
+@st.cache_resource(show_spinner=False)
+def get_advisory_outbox_service(db_path, _cooldown_service):
+    return AdvisoryOutboxService(SQLiteOutboxStore(db_path), cooldown_service=_cooldown_service)
+
+
 def render_manual_advisory_send(entry_key, button_label, subject, body, location,
                                 severity, email_recipients, sms_to,
                                 use_container_width=False):
     """Send button shared by the Dashboard and Agent 5 entry points.
 
-    Both entry points use the same cooldown service and the same location and
-    channel keys, so neither can be used to bypass the other's cooldown.
+    Both entry points use the same outbox and cooldown services with the same
+    location and channel keys, so neither can bypass cooldown or send without
+    explicit approval of the exact message and recipients.
     """
     service = get_advisory_cooldown_service(ADVISORY_COOLDOWN_DB, ADVISORY_COOLDOWN_MINUTES)
     if ADVISORY_COOLDOWN_CONFIG_ERROR:
@@ -658,19 +680,33 @@ def render_manual_advisory_send(entry_key, button_label, subject, body, location
         except ValueError as exc:
             validation_errors.append(("Email", str(exc)))
         else:
-            channels.append(("email", "Email", lambda: send_alert(subject, body, validated_emails)))
+            channels.append(
+                (
+                    "email",
+                    "Email",
+                    validated_emails,
+                    lambda: send_alert(subject, body, validated_emails, raise_uncertain=True),
+                )
+            )
     if sms_to:
         try:
             validated_sms = validate_phone_number(sms_to)
         except ValueError as exc:
             validation_errors.append(("SMS", str(exc)))
         else:
-            channels.append(("sms", "SMS", lambda: send_sms_alert(body, validated_sms)))
+            channels.append(
+                (
+                    "sms",
+                    "SMS",
+                    [validated_sms],
+                    lambda: send_sms_alert(body, validated_sms, raise_uncertain=True),
+                )
+            )
 
     # Show the cooldown before the user clicks, and offer a deliberate
     # override: it needs its own checkbox and is reset after every use.
     override = False
-    blocked = [(ch, service.check(location, ch, severity)) for ch, _, _ in channels]
+    blocked = [(ch, service.check(location, ch, severity)) for ch, _, _, _ in channels]
     blocked = [(ch, d) for ch, d in blocked if not d.allowed]
     nonce_key = f"{entry_key}_override_nonce"
     nonce = st.session_state.get(nonce_key, 0)
@@ -685,6 +721,19 @@ def render_manual_advisory_send(entry_key, button_label, subject, body, location
                  "cooldown. It resets after every send.",
         )
 
+    approved = False
+    if channels:
+        digest = "|".join(
+            compute_payload_hash(location, ch, severity, subject, body, rcpts)[:10]
+            for ch, _, rcpts, _ in channels
+        )
+        approved = st.checkbox(
+            "Approve exact advisory message and recipients for manual send",
+            key=f"{entry_key}_approve_{digest}",
+            value=False,
+            help="Editing the message or recipients clears approval.",
+        )
+
     if not st.button(button_label, key=f"{entry_key}_send",
                      use_container_width=use_container_width):
         return
@@ -695,16 +744,54 @@ def render_manual_advisory_send(entry_key, button_label, subject, body, location
     for label, err_message in validation_errors:
         st.error(f"{label}: {err_message}")
 
-    for channel, label, send_fn in channels:
-        outcome = service.send(location, channel, severity, send_fn, override=override)
-        if outcome.suppressed:
-            # The full cooldown reason is already shown above the button.
+    if channels and not approved:
+        st.warning("Approve exact advisory message and recipients before sending.")
+        return
+
+    outbox_service = get_advisory_outbox_service(ADVISORY_OUTBOX_DB, service) if channels else None
+    for channel, label, rcpts, send_fn in channels:
+        entry = outbox_service.create_draft(
+            location=location,
+            channel=channel,
+            severity=severity,
+            subject=subject,
+            body=body,
+            recipients=rcpts,
+            scope=f"{entry_key}:{nonce}",
+        )
+        if entry.status == "draft":
+            entry = outbox_service.approve(
+                entry.id,
+                approved_by=entry_key,
+                location=location,
+                channel=channel,
+                severity=severity,
+                subject=subject,
+                body=body,
+                recipients=rcpts,
+            )
+        result = outbox_service.dispatch(
+            entry.id,
+            location=location,
+            channel=channel,
+            severity=severity,
+            subject=subject,
+            body=body,
+            recipients=rcpts,
+            send_fn=send_fn,
+            override_cooldown=override,
+        )
+        if result.blocked_reason == "cooldown_active":
             st.warning(f"{label}: not sent, cooldown active.")
-        elif outcome.sent:
-            note = " (cooldown overridden)" if outcome.overridden else ""
-            st.success(f"{label}: {outcome.message}{note}")
+        elif result.blocked_reason:
+            st.warning(f"{label}: {result.message}")
+        elif result.dispatched:
+            note = " (cooldown overridden)" if result.outcome and result.outcome.overridden else ""
+            st.success(f"{label}: {result.message}{note}")
+        elif result.entry.status == "uncertain":
+            st.warning(f"{label}: delivery outcome uncertain ({result.message}). Automatic retry disabled.")
         else:
-            st.error(f"{label}: {outcome.message}")
+            st.error(f"{label}: {result.message}")
     if override:
         st.session_state[nonce_key] = nonce + 1
 

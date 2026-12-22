@@ -51,6 +51,7 @@ The holdout file must contain only records later than the model's actual trainin
 - The preprocessing scripts use different approximate Uttarakhand bounding boxes. The checked-in variants include latitude 28.5–31.5°N and longitude ranges of 77.0–81.0°E or 77.5–81.5°E. They are rectangular extraction windows, not validated administrative or hazard boundaries.
 - The HDF5 and prepared CSV input files are external/local data and are not committed here. Exact temporal coverage and completeness depend on the files supplied by the operator.
 - Satellite precipitation products are gridded estimates. They do not provide street-level conditions, local drainage, river-stage measurements, or verified slope/road status.
+- The dashboard map does not extrapolate a single-point risk score into a synthetic heatmap; see [docs/spatial-layer.md](docs/spatial-layer.md) for the provenance-aware spatial contract, fallback behavior, and spatial limitations.
 - The dashboard may scan up to 12 forecast hours when a stacking model and hourly forecast inputs are available. It reports an internal screening signal when a forecast score exceeds 75; this lead time has not been validated against an independent event set.
 - The prototype has not been validated across all Himalayan regions, elevations, seasons, or extreme-event types.
 

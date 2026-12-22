@@ -35,7 +35,7 @@ Options: `--scale` multiplies the perturbation steps,
 `--jump-tolerance` flags absolute output differences
 in **score points**, `--boundary-epsilon` controls how
 close threshold probes are to each heuristic threshold, and `--no-plots`
-disables PNG generation.
+disables SVG generation.
 
 ## Experiment design
 
@@ -69,11 +69,11 @@ disables PNG generation.
 artifacts/model_stress/
   stress_results.json      # metadata, availability, invalid-input results, probes
   stress_results.csv       # one row per perturbation, per-model deltas/status
-  sensitivity_rf.png       # max abs score change per feature on seeded cases
-  sensitivity_xgb.png
-  sensitivity_stacking.png
-  sensitivity_lstm.png
-  sensitivity_combined.png
+  sensitivity_rf.svg       # max abs score change per feature on seeded cases
+  sensitivity_xgb.svg
+  sensitivity_stacking.svg
+  sensitivity_lstm.svg
+  sensitivity_combined.svg
 ```
 
 The generated artifacts are local outputs; no live alerts, email, SMS,

@@ -369,24 +369,40 @@ def export_results(report: dict, directory: Path, *, plots=True):
             writer.writeheader()
             writer.writerows({**row, "discontinuities": "|".join(row["discontinuities"])} for row in rows)
     if plots:
-        import matplotlib
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-        for name in ("rf", "xgb", "stacking", "lstm", "combined"):
-            features = list(FIELDS)
-            magnitudes = [
-                max((row[f"{name}_abs_delta"] for row in rows if row["experiment"] == "single"
-                     and row["feature"] == field and row[f"{name}_abs_delta"] is not None), default=0.0)
-                for field in features
-            ]
-            fig, ax = plt.subplots(figsize=(8, 4))
-            ax.bar(features, magnitudes)
-            ax.set_ylabel("Maximum absolute score change (points)")
-            ax.set_title(f"Seeded synthetic sensitivity: {name} (not model accuracy)")
-            fig.tight_layout()
-            fig.savefig(directory / f"sensitivity_{name}.png", dpi=130)
-            plt.close(fig)
+        # SVG is dependency-free and works even when the application's
+        # Streamlit test suite replaces matplotlib with a lightweight stub.
+        from html import escape
 
+        for name in ("rf", "xgb", "stacking", "lstm", "combined"):
+            magnitudes = [
+                max((row[f"{name}_abs_delta"] for row in rows
+                     if row["experiment"] == "single"
+                     and row["feature"] == field
+                     and row[f"{name}_abs_delta"] is not None), default=0.0)
+                for field in FIELDS
+            ]
+            ceiling = max([1.0, *magnitudes])
+            bars = []
+            for index, (field, magnitude) in enumerate(zip(FIELDS, magnitudes)):
+                x = 80 + index * 120
+                height = 185 * magnitude / ceiling
+                y = 245 - height
+                bars.extend([
+                    f'<rect x="{x}" y="{y:.2f}" width="72" height="{height:.2f}" fill="#64748b"/>',
+                    f'<text x="{x + 36}" y="267" font-size="12" text-anchor="middle">{escape(field)}</text>',
+                    f'<text x="{x + 36}" y="{y - 6:.2f}" font-size="12" text-anchor="middle">{magnitude:.2f}</text>',
+                ])
+            svg = "\n".join([
+                '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 830 310" role="img">',
+                f'<title>Seeded synthetic feature sensitivity: {escape(name)}</title>',
+                '<rect width="830" height="310" fill="#ffffff"/>',
+                '<text x="25" y="30" font-size="18" fill="#1f2937">Synthetic sensitivity (not accuracy)</text>',
+                '<text x="25" y="49" font-size="12" fill="#374151">Max absolute score change (points)</text>',
+                '<line x1="65" y1="245" x2="795" y2="245" stroke="#111827"/>',
+                *bars,
+                '</svg>',
+            ])
+            (directory / f"sensitivity_{name}.svg").write_text(svg + "\n", encoding="utf-8")
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)

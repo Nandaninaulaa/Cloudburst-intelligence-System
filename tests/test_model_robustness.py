@@ -130,8 +130,9 @@ def test_export_writes_machine_readable_files_and_local_plots(tmp_path):
     assert "experiment,scenario,feature" in text
     assert "threshold" in text
     for name in ("rf", "xgb", "stacking", "lstm", "combined"):
-        path = tmp_path / f"sensitivity_{name}.png"
+        path = tmp_path / f"sensitivity_{name}.svg"
         assert path.exists() and path.stat().st_size > 100
+        assert "<svg" in path.read_text(encoding="utf-8")
 
 
 def test_missing_models_remain_visible_in_export(tmp_path):
@@ -140,4 +141,4 @@ def test_missing_models_remain_visible_in_export(tmp_path):
     assert report["model_availability"]["combined"]["status"] == "unavailable"
     assert all(row["combined_abs_delta"] is None for row in report["perturbations"])
     export_results(report, tmp_path, plots=False)
-    assert not list(tmp_path.glob("*.png"))
+    assert not list(tmp_path.glob("*.svg"))

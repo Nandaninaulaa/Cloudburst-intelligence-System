@@ -9,11 +9,15 @@ import argparse
 import csv
 import json
 import math
+import sys
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 
 import numpy as np
+
+# Support direct execution: python scripts/stress_test_models.py from repo root.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.prediction.feature_contract import (
     FeatureContractError, RAINFALL_SEQUENCE_V1, TABULAR_V1,

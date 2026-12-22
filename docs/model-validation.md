@@ -73,6 +73,45 @@ The script can verify temporal separation from the declared cutoff, but it canno
 
 No numerical temporal metrics are filled into this document until such an untouched dataset is supplied and the evaluator has been run.
 
+## Offline calibration diagnostics
+
+scripts/evaluate_calibration.py assesses **raw model probabilities** (the positive-class output of a saved model's predict_proba) against ground-truth labels. It is an offline, experimental tool. Nothing it produces is read by the dashboard or changes the risk bands.
+
+### Why the dashboard index is not a probability
+
+The 0–100 dashboard value blends model output with hand-written weather rules (nominally 60% / 40%) and applies a hard-coded floor when rainfall and humidity are both high. Calibration asks a narrow question: among all cases given a probability of, say, 0.3, did about 30% turn out to be events? That question only makes sense for a number that was produced as a probability of the event. The blended index is not: its rule component and floor were chosen by hand, and dividing it by 100 does not turn it into an event frequency. Do not pass the dashboard index to this script, and do not read a calibration result as a statement about the index.
+
+### What it reports
+
+For the evaluation data, and for each calibration method that could be fitted:
+
+- Brier score and log loss;
+- expected calibration error (ECE) and maximum calibration error over equal-width bins;
+- reliability-diagram data: for each bin, the sample count, mean predicted probability and observed event rate;
+- input, used and dropped row counts, event prevalence, and flags for single-class labels and constant predictions.
+
+Rows whose label or probability is missing or non-finite are dropped and counted. Labels other than 0/1 and probabilities outside [0, 1] stop the run. Data with only one class is still assessed, but it is flagged, because it cannot show whether events and non-events are separated.
+
+### Calibration experiments
+
+With --calibration-data, the script fits Platt scaling (logistic regression on the logit of the probability) and isotonic regression on that file only, then applies them to the evaluation file. The two files must not share a sample. With --id-column the check compares ids; without it, whole rows are compared. If they overlap the script stops with an error. A calibrator is skipped, with the reason recorded, when the calibration file has only one class.
+
+~~~bash
+python scripts/evaluate_calibration.py \
+  --calibration-data /path/to/calibration_split.csv \
+  --evaluation-data /path/to/untouched_future_holdout.csv \
+  --id-column sample_id \
+  --model-name stacking_cloudburst_model \
+  --calibration-split 2024-validation \
+  --evaluation-split 2025-holdout
+~~~
+
+Each CSV needs a label column and a probability column (--label-column and --probability-column change the names). The script writes reports/<model>-calibration.json and reports/<model>-reliability.csv. Output is deterministic for the same input.
+
+python scripts/evaluate_calibration.py --synthetic-demo runs the tool on built-in synthetic data from a deliberately over-confident model. Its report says it is synthetic: it checks the arithmetic of the tool and does not establish real-world calibration.
+
+A calibration result is evidence only when the evaluation file is an untouched future-period holdout that was never used to train or select the model, and the calibration file is a separate split. Calibrated probabilities are not used by the dashboard by default.
+
 ## Dataset coverage and geographic limits
 
 The checked-in extraction scripts show approximate Uttarakhand rectangular windows, but they are not consistent:

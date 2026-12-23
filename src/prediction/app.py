@@ -18,6 +18,11 @@ from src.prediction.feature_contract import (
     tabular_features,
     tabular_features_from_weather,
 )
+from src.prediction.artifact_trust import (
+    ArtifactTrustError,
+    default_policy_for_dir,
+    load_trusted_artifact,
+)
 from src.weather import build_weather_service
 from src.prediction.advisory_cooldown import (
     DEFAULT_COOLDOWN_MINUTES,
@@ -228,16 +233,17 @@ def load_models(cache_buster=3):
     # original adjacent-file lookup for development checkouts.
     project_model_dir = BASE_DIR.parent.parent / "model"
     model_dir = project_model_dir if project_model_dir.exists() else BASE_DIR
+    trust_policy = default_policy_for_dir(model_dir)
     rf_path = model_dir / "rf_cloudburst_model.pkl"
     print(f"\n[DEBUG] Loading RF Model From: {rf_path}")
-    rf_model = joblib.load(rf_path)
+    rf_model = load_trusted_artifact(rf_path, joblib.load, trust_policy)
     print(f"[DEBUG] Loaded Features: {getattr(rf_model, 'feature_names_in_', 'NOT FOUND')}\n")
     
     # Check if XGBoost is available
     xgb_path = model_dir / "xgb_cloudburst_model.pkl"
     if xgb_path.exists():
         try:
-            xgb_model = joblib.load(xgb_path)
+            xgb_model = load_trusted_artifact(xgb_path, joblib.load, trust_policy)
         except Exception as e:
             print("XGB Load Error:", e)
             xgb_model = None
@@ -248,7 +254,7 @@ def load_models(cache_buster=3):
     stacking_path = model_dir / "stacking_cloudburst_model.pkl"
     if stacking_path.exists():
         try:
-            stacking_model = joblib.load(stacking_path)
+            stacking_model = load_trusted_artifact(stacking_path, joblib.load, trust_policy)
         except Exception as e:
             print("Stacking Load Error:", e)
             stacking_model = None
@@ -265,9 +271,11 @@ def load_models(cache_buster=3):
             import tensorflow as tf
             # Disabling warnings
             tf.get_logger().setLevel('ERROR')
-            lstm_model = load_model(lstm_path)
-            lstm_scaler = joblib.load(scaler_path)
+            lstm_model = load_trusted_artifact(lstm_path, load_model, trust_policy)
+            lstm_scaler = load_trusted_artifact(scaler_path, joblib.load, trust_policy)
             return rf_model, lstm_model, lstm_scaler, xgb_model, stacking_model
+        except ArtifactTrustError as e:
+            print("LSTM Trust Error:", e)
         except Exception as e:
             print("LSTM Load Error:", e)
     return rf_model, None, None, xgb_model, stacking_model

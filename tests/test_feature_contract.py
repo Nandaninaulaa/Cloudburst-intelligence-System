@@ -141,12 +141,15 @@ def _literal_feature_lists(source):
 
 
 def test_app_has_no_hand_written_feature_lists_or_frames():
-    source = APP.read_text(encoding="utf-8")
-    assert _literal_feature_lists(source) == []
-    assert "reshape(1, 4, 1)" not in source
+    app_source = APP.read_text(encoding="utf-8")
+    inference_source = Path("src/prediction/inference.py").read_text(encoding="utf-8")
+    combined_source = app_source + "\n" + inference_source
+    assert _literal_feature_lists(app_source) == []
+    assert _literal_feature_lists(inference_source) == []
+    assert "reshape(1, 4, 1)" not in combined_source
     for builder in ("tabular_features_from_weather(", "tabular_features(", "rainfall_sequence(",
                     "lstm_input(", "screen_loaded_models("):
-        assert builder in source
+        assert builder in combined_source
 
 
 # ---------------------------------------------------------------------------

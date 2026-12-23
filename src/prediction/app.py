@@ -1,4 +1,12 @@
 from src.prediction.risk_utils import RISK_THRESHOLDS, risk_label
+from src.prediction.inference import (
+    InferenceError,
+    InferenceRequest,
+    ModelBundle,
+    calculate_confidence,
+    run_inference,
+    scan_lead_time_hours,
+)
 from src.prediction.spatial_layer import (
     CellBounds,
     HistoricalEventPoint,
@@ -296,31 +304,6 @@ else:
     for _issue in _screened.issues:
         st.sidebar.warning(f"Model disabled: {_issue}")
 
-def calculate_confidence(rf_p, xgb_p, stack_p, lstm_p):
-    preds = []
-    if rf_p is not None: preds.append(rf_p)
-    if xgb_p is not None: preds.append(xgb_p)
-    if stack_p is not None: preds.append(stack_p)
-    if lstm_p is not None: preds.append(lstm_p)
-    
-    if len(preds) > 1:
-        std_val = np.std(preds)
-        conf = max(10, 100 - (std_val * 2.5))
-    else:
-        conf = 85.0
-        
-    if conf > 80:
-        label = "High"
-        color = "#059669"
-    elif conf > 50:
-        label = "Moderate"
-        color = "#d97706"
-    else:
-        label = "Low"
-        color = "#dc2626"
-        
-    return round(conf, 1), label, color
-
 FEATURE_NAMES = [
     "Current Rainfall", "Rainfall –1 hr", "Rainfall –2 hrs", "Rainfall –3 hrs",
     "Year", "Month", "Day", "Hour", "Latitude", "Longitude",
@@ -367,7 +350,7 @@ def get_forecast(city):
 # ═══════════════════════════════════════════════════════════
 def predict_for_watchlist(name, lat, lon, now_dt):
     """Compute the hybrid cloudburst risk score for any (lat, lon) coordinate.
-    Uses the same ensemble logic as the main prediction pipeline.
+    Uses the shared inference orchestration engine.
     Designed to work for single predictions, watchlist, and future heatmap use."""
     query = f"{lat},{lon}"
     wx = get_weather(query)
@@ -375,92 +358,44 @@ def predict_for_watchlist(name, lat, lon, now_dt):
         return None
 
     base = wx["precip"]
-    lag1, lag2, lag3 = 0.0, 0.0, 0.0  # No stored sequence for watchlist locations
-
-    # Same shared builders as the main prediction (feature_contract.py).
+    request = InferenceRequest(
+        weather=wx,
+        when=now_dt,
+        precip_mm=base,
+        rain_lags_mm=(0.0, 0.0, 0.0),
+        latitude=lat,
+        longitude=lon,
+        include_cloud_and_wind=False,
+    )
+    models = ModelBundle(
+        rf_model=rf_model,
+        xgb_model=xgb_model,
+        stacking_model=stacking_model,
+        lstm_model=lstm_model,
+        lstm_scaler=lstm_scaler,
+    )
     try:
-        X = tabular_features_from_weather(
-            wx, now_dt, precip_mm=base, rain_lags_mm=(lag1, lag2, lag3),
-            latitude=lat, longitude=lon,
-        )
-        seq = rainfall_sequence(base, lag1, lag2, lag3)
+        result = run_inference(request, models)
     except FeatureContractError as error:
         st.warning(f"Skipped watchlist location {name}: {error}")
         return None
-
-    rf_p = rf_model.predict_proba(X)[0][1] * 100
-
-    if xgb_model is not None:
-        xgb_p = xgb_model.predict_proba(X)[0][1] * 100
-    else:
-        xgb_p = rf_p
-
-    if lstm_model is not None and lstm_scaler is not None:
-        seq_s = lstm_input(lstm_scaler, seq)
-        lstm_p = lstm_model.predict(seq_s, verbose=0)[0][0] * 100
-    else:
-        lstm_p = None
-
-    if stacking_model is not None:
-        # The persisted StackingClassifier was trained on the RF features
-        # only.  Passing an LSTM probability adds an unseen column and makes
-        # sklearn reject the prediction input.
-        stack_p = stacking_model.predict_proba(X)[0][1] * 100
-    else:
-        stack_p = None
-
-    if lstm_p is not None:
-        if stack_p is not None:
-            ml_prob = 0.50 * lstm_p + 0.50 * stack_p
-        elif xgb_model is not None:
-            ml_prob = 0.40 * lstm_p + 0.30 * xgb_p + 0.30 * rf_p
-        else:
-            ml_prob = 0.60 * lstm_p + 0.40 * rf_p
-    else:
-        if stack_p is not None:
-            ml_prob = stack_p
-        elif xgb_model is not None:
-            ml_prob = 0.50 * xgb_p + 0.50 * rf_p
-        else:
-            ml_prob = rf_p
-
-    # Rule-based risk
-    rule = 0
-    if base > 150:   rule += 50
-    elif base > 100: rule += 30
-    elif base > 50:  rule += 15
-    if wx["humidity"] > 95: rule += 15
-    elif wx["humidity"] > 85: rule += 10
-    if wx["pressure"] < 1000: rule += 10
-    elev = wx.get("elevation", 0) or 0
-    if 1000 <= elev <= 3000: rule += 12
-    elif elev > 3000: rule += 5
-    rule = min(rule, 100)
-
-    prob = 0.6 * ml_prob + 0.4 * rule
-    if base > 150 and wx["humidity"] > 90:
-        prob = max(prob, 90)
-
-    conf_score, conf_lbl, conf_col = calculate_confidence(
-        rf_p, 
-        xgb_p if xgb_model is not None else None, 
-        stack_p, 
-        lstm_p if (lstm_model is not None and lstm_scaler is not None) else None
-    )
+    except InferenceError as error:
+        st.warning(f"Skipped watchlist location {name}: {error}")
+        return None
 
     return {
         "name":        name,
         "lat":         lat,
         "lon":         lon,
-        "probability": round(prob, 1),
+        "probability": round(result.probability, 1),
         "temp":        wx["temp"],
         "humidity":    wx["humidity"],
         "precip":      base,
-        "risk":        risk_label(prob),
+        "risk":        result.risk_band,
         "wx":          wx,
-        "confidence_score": conf_score,
-        "confidence_label": conf_lbl,
-        "confidence_color": conf_col,
+        "confidence_score": result.confidence_score,
+        "confidence_label": result.confidence_label,
+        "confidence_color": result.confidence_color,
     }
 
 
@@ -1004,162 +939,85 @@ base, lag1, lag2, lag3 = split_rainfall_history(history)
 
 # Model inputs come only from the shared feature-contract builders, which
 # validate names, order, types, units/ranges and missing values.
+_models = ModelBundle(
+    rf_model=rf_model,
+    xgb_model=xgb_model,
+    stacking_model=stacking_model,
+    lstm_model=lstm_model,
+    lstm_scaler=lstm_scaler,
+)
+_request = InferenceRequest(
+    weather=wx,
+    when=now,
+    precip_mm=base,
+    rain_lags_mm=(lag1, lag2, lag3),
+    include_cloud_and_wind=True,
+)
 try:
-    X_rf = tabular_features_from_weather(wx, now, precip_mm=base, rain_lags_mm=(lag1, lag2, lag3))
-    rain_seq = rainfall_sequence(base, lag1, lag2, lag3)
+    _inference_result = run_inference(_request, _models)
 except FeatureContractError as _input_error:
     st.error(f"Weather inputs for {location_name} are outside the model's feature contract: {_input_error}")
     st.stop()
+except InferenceError as _inference_error:
+    st.error(f"Model inference failed for {location_name}: {_inference_error}")
+    st.stop()
 
-# -------------------------------
-# ML Prediction (Ensemble Engine)
-# -------------------------------
-rf_prob = rf_model.predict_proba(X_rf)[0][1] * 100
-lstm_raw_prob = None
+rf_prob = _inference_result.rf_prob
+xgb_prob = _inference_result.xgb_prob
+stacking_prob = _inference_result.stacking_prob
+lstm_raw_prob = _inference_result.lstm_prob
+ml_prob = _inference_result.ml_probability
+rule_risk = _inference_result.rule_risk
+probability = _inference_result.probability
+conf_score = _inference_result.confidence_score
+conf_label = _inference_result.confidence_label
+conf_color = _inference_result.confidence_color
 
-if xgb_model is not None:
-    xgb_prob = xgb_model.predict_proba(X_rf)[0][1] * 100
-else:
-    xgb_prob = rf_prob
-
-if lstm_model is not None and lstm_scaler is not None:
-    # Prepare data for LSTM: shape (1, 4, 1) in temporal order
-    lstm_3d = lstm_input(lstm_scaler, rain_seq)
-    lstm_raw_prob = lstm_model.predict(lstm_3d, verbose=0)[0][0] * 100
-
-if stacking_model is not None:
-    import time
-    t0 = time.time()
-    stacking_prob = stacking_model.predict_proba(X_rf)[0][1] * 100
-    latency_ms = (time.time() - t0) * 1000
+_stack_outcome = _inference_result.model_outcomes["stacking"]
+if _stack_outcome.status == "ok" and _stack_outcome.latency_ms is not None:
     try:
-        import os
         msize = os.path.getsize(BASE_DIR / 'stacking_cloudburst_model.pkl') / (1024 * 1024)
-    except:
+    except Exception:
         msize = 0.0
-    st.sidebar.markdown(f"<div style='font-size:0.75rem; color:#64748b; padding-top:15px; border-top:1px solid #e2e8f0; margin-top:15px;'>⏱ Inference Time: {latency_ms:.1f} ms | 📦 Model Size: {msize:.1f} MB</div>", unsafe_allow_html=True)
-else:
-    stacking_prob = None
+    st.sidebar.markdown(
+        f"<div style='font-size:0.75rem; color:#64748b; padding-top:15px; border-top:1px solid #e2e8f0; margin-top:15px;'>⏱ Inference Time: {_stack_outcome.latency_ms:.1f} ms | 📦 Model Size: {msize:.1f} MB</div>",
+        unsafe_allow_html=True,
+    )
 
-if lstm_raw_prob is not None:
-    # Advanced Weighted Average Ensemble
-    if stacking_prob is not None:
-        ml_prob = (0.50 * lstm_raw_prob) + (0.50 * stacking_prob)
-        st.sidebar.markdown(f"<div style='font-size:0.75rem; color:#059669; padding-top:10px;'>Meta-Learner Ensemble Active (Stacking: {stacking_prob:.0f}% | Attn-LSTM: {lstm_raw_prob:.0f}%)</div>", unsafe_allow_html=True)
-    elif xgb_model is not None:
-        ml_prob = (0.40 * lstm_raw_prob) + (0.30 * xgb_prob) + (0.30 * rf_prob)
-        st.sidebar.markdown(f"<div style='font-size:0.75rem; color:#059669; padding-top:10px;'>Hybrid Ensemble Active (LSTM: {lstm_raw_prob:.0f}% | XGB: {xgb_prob:.0f}% | RF: {rf_prob:.0f}%)</div>", unsafe_allow_html=True)
-    else:
-        ml_prob = (0.60 * lstm_raw_prob) + (0.40 * rf_prob)
-        st.sidebar.markdown(f"<div style='font-size:0.75rem; color:#059669; padding-top:10px;'>LSTM Ensemble Active (LSTM: {lstm_raw_prob:.0f}% | RF: {rf_prob:.0f}%)</div>", unsafe_allow_html=True)
+if _inference_result.ensemble_mode == "meta_learner":
+    st.sidebar.markdown(f"<div style='font-size:0.75rem; color:#059669; padding-top:10px;'>Meta-Learner Ensemble Active (Stacking: {stacking_prob:.0f}% | Attn-LSTM: {lstm_raw_prob:.0f}%)</div>", unsafe_allow_html=True)
+elif _inference_result.ensemble_mode == "hybrid":
+    st.sidebar.markdown(f"<div style='font-size:0.75rem; color:#059669; padding-top:10px;'>Hybrid Ensemble Active (LSTM: {lstm_raw_prob:.0f}% | XGB: {xgb_prob:.0f}% | RF: {rf_prob:.0f}%)</div>", unsafe_allow_html=True)
+elif _inference_result.ensemble_mode == "lstm_rf":
+    st.sidebar.markdown(f"<div style='font-size:0.75rem; color:#059669; padding-top:10px;'>LSTM Ensemble Active (LSTM: {lstm_raw_prob:.0f}% | RF: {rf_prob:.0f}%)</div>", unsafe_allow_html=True)
+elif _inference_result.ensemble_mode == "stacking":
+    st.sidebar.markdown(f"<div style='font-size:0.75rem; color:#d97706; padding-top:10px;'>Stacking Meta-Learner Active (Stacking: {stacking_prob:.0f}%)</div>", unsafe_allow_html=True)
+elif _inference_result.ensemble_mode == "rf_xgb":
+    st.sidebar.markdown(f"<div style='font-size:0.75rem; color:#d97706; padding-top:10px;'>RF + XGB Active (XGB: {xgb_prob:.0f}% | RF: {rf_prob:.0f}%)</div>", unsafe_allow_html=True)
 else:
-    if stacking_prob is not None:
-        ml_prob = stacking_prob
-        st.sidebar.markdown(f"<div style='font-size:0.75rem; color:#d97706; padding-top:10px;'>Stacking Meta-Learner Active (Stacking: {stacking_prob:.0f}%)</div>", unsafe_allow_html=True)
-    elif xgb_model is not None:
-        ml_prob = (0.50 * xgb_prob) + (0.50 * rf_prob)
-        st.sidebar.markdown(f"<div style='font-size:0.75rem; color:#d97706; padding-top:10px;'>RF + XGB Active (XGB: {xgb_prob:.0f}% | RF: {rf_prob:.0f}%)</div>", unsafe_allow_html=True)
-    else:
-        ml_prob = rf_prob
-        st.sidebar.markdown("<div style='font-size:0.75rem; color:#d97706; padding-top:10px;'>LSTM Model Training... Using RF mode</div>", unsafe_allow_html=True)
+    st.sidebar.markdown("<div style='font-size:0.75rem; color:#d97706; padding-top:10px;'>LSTM Model Training... Using RF mode</div>", unsafe_allow_html=True)
 
 # -------------------------------
 # EARLY WARNING LEAD TIME (NEW 🔥)
 # -------------------------------
-lead_time_hours = None
-if is_live and forecast and stacking_model is not None:
-    for i, f_hr in enumerate(forecast[:12]):
-        f_precip = f_hr.get("precip", 0)
-        f_humid = f_hr.get("humidity", wx["humidity"])
-        # The forecast hour's date parts come from a real timestamp, so the
-        # hour stays in 0-23 (previously now.hour+i+1 could reach 34).
-        f_when = now + timedelta(hours=i + 1)
-        try:
-            future_X = tabular_features(
-                latitude=wx["lat"], longitude=wx["lon"], precip_mm=f_precip, when=f_when,
-                rain_lags_mm=(base, lag1, lag2), humidity_pct=f_humid,
-                pressure_hpa=wx["pressure"] - 2, wind_ms=wx["wind"], temp_c=wx["temp"],
-                pressure_delta_hpa=-2.0, humidity_delta_pct=5.0,
-            )
-            f_seq = rainfall_sequence(f_precip, base, lag1, lag2)
-        except FeatureContractError as _forecast_error:
-            print(f"[feature contract] lead-time scan stopped at forecast hour {i + 1}: {_forecast_error}")
-            break
-
-        if lstm_model is not None and lstm_scaler is not None:
-            f_lstm_3d = lstm_input(lstm_scaler, f_seq)
-            f_lstm_prob = lstm_model.predict(f_lstm_3d, verbose=0)[0][0]
-        else:
-            f_lstm_prob = rf_model.predict_proba(future_X)[0][1]
-
-        f_prob = stacking_model.predict_proba(future_X)[0][1] * 100
-        if f_prob > 75:
-            lead_time_hours = i + 1
-            break
-
-# -------------------------------
-# RULE-BASED RISK
-# -------------------------------
-rule_risk = 0
-
-# 🌧 Rainfall
-if base > 150:
-    rule_risk += 50
-elif base > 100:
-    rule_risk += 30
-elif base > 50:
-    rule_risk += 15
-
-# 💧 Humidity
-if wx["humidity"] > 95:
-    rule_risk += 15
-elif wx["humidity"] > 85:
-    rule_risk += 10
-
-# 🔵 Pressure
-if wx["pressure"] < 1000:
-    rule_risk += 10
-
-# ☁ Cloud
-if wx["cloud"] != "—" and wx["cloud"] > 90:
-    rule_risk += 10
-
-# 💨 Wind
-if wx["wind"] > 8:
-    rule_risk += 5
-
-# 🏔 Elevation
-elev = wx.get("elevation", 0) or 0
-if 1000 <= elev <= 3000:
-    rule_risk += 12
-elif elev > 3000:
-    rule_risk += 5
-
-rule_risk = min(rule_risk, 100)
-
-# -------------------------------
-# HYBRID RISK (FINAL)
-# -------------------------------
-probability = 0.6 * ml_prob + 0.4 * rule_risk
-
-# -------------------------------
-# HARD OVERRIDE (VERY IMPORTANT 🔥)
-# -------------------------------
-if base > 150 and wx["humidity"] > 90:
-    probability = max(probability, 90)
-
-# Calculate prediction confidence
-conf_score, conf_label, conf_color = calculate_confidence(
-    rf_prob, 
-    xgb_prob if xgb_model is not None else None, 
-    stacking_prob, 
-    lstm_raw_prob if (lstm_model is not None and lstm_scaler is not None) else None
+lead_time_hours = (
+    scan_lead_time_hours(
+        weather=wx,
+        forecast=forecast,
+        now=now,
+        base_precip_mm=base,
+        lag1_mm=lag1,
+        lag2_mm=lag2,
+        models=_models,
+    )
+    if is_live and forecast
+    else None
 )
 
 # -------------------------------
 # A severe band changes dashboard presentation only.
 # Model scores never trigger automatic email or SMS dispatch.
-alert_now = risk_label(probability) == "SEVERE"
+alert_now = _inference_result.risk_band == "SEVERE"
 
 # PAGE HEADER
 # ═══════════════════════════════════════════════════════════

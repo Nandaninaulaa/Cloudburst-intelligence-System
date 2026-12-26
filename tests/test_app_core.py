@@ -128,6 +128,13 @@ sys.modules["matplotlib.pyplot"] = matplotlib_pyplot
 
 # Folium stubs
 folium = types.ModuleType("folium")
+folium.Map = MagicMock()
+folium.FeatureGroup = MagicMock()
+folium.CircleMarker = MagicMock()
+folium.Rectangle = MagicMock()
+folium.LayerControl = MagicMock()
+folium.Popup = MagicMock()
+folium.Element = MagicMock()
 folium_plugins = types.ModuleType("folium.plugins")
 folium_plugins.HeatMap = MagicMock()
 folium_plugins.HeatMapWithTime = MagicMock()
@@ -148,22 +155,16 @@ dotenv.load_dotenv = _noop
 sys.modules["dotenv"] = dotenv
 
 
-# Requests stub
-requests = types.ModuleType("requests")
+# Network guard: preserve real requests exception classes
+# while preventing unintended network calls during tests.
+import requests
 
-
-class RequestException(Exception):
-    pass
-
-
-def _requests_get(*args, **kwargs):
-    raise RequestException()
-
-
-requests.RequestException = RequestException
-requests.get = _requests_get
-sys.modules["requests"] = requests
-
+requests_get_patcher = patch.object(
+    requests,
+    "get",
+    side_effect=requests.RequestException("network disabled in tests"),
+)
+requests_get_patcher.start()
 
 # Twilio stubs
 twilio = types.ModuleType("twilio")
@@ -189,6 +190,12 @@ except _StopApp:
     pass
 
 
+def teardown_module(module):
+    """Undo the module-level patches so they do not leak into other test files."""
+    requests_get_patcher.stop()
+    joblib_load_patcher.stop()
+
+
 def test_calculate_confidence_full_agreement():
     assert app.calculate_confidence(50, 50, 50, 50) == (100.0, "High", "#059669")
 
@@ -211,34 +218,87 @@ def test_calculate_confidence_partial_agreement():
 
     
 
-def _json_response(payload):
-    response = MagicMock()
-    response.raise_for_status.return_value = None
-    response.json.return_value = payload
-    return response
+
+# Weather fetching goes through app.weather_service (src/weather).
+# Use fake HTTP responses to test parsing without network calls.
+from src.weather import WeatherService
+from src.weather.open_meteo import (
+    ELEVATION_URL,
+    FORECAST_URL,
+    GEOCODING_URL,
+    OpenMeteoProvider,
+)
+
+_DEHRADUN = {
+    "latitude": 30.27,
+    "longitude": 78.0,
+    "name": "Dehradun",
+    "country": "India",
+}
+
+
+class _FakeResponse:
+    def __init__(self, payload, status_code=200):
+        self.status_code = status_code
+        self._payload = payload
+
+    def json(self):
+        return self._payload
+
+
+class _RouteHttp:
+    """Answers by URL with a payload or an exception."""
+
+    def __init__(self, routes):
+        self.routes = routes
+
+    def get(self, url, params=None, timeout=None):
+        answer = self.routes[url]
+        if isinstance(answer, Exception):
+            raise answer
+        return _FakeResponse(answer)
+
+
+def _open_meteo_service(forecast, geocoding=None, elevation=640):
+    routes = {
+        GEOCODING_URL: (
+            geocoding
+            if geocoding is not None
+            else {"results": [_DEHRADUN]}
+        ),
+        FORECAST_URL: forecast,
+        ELEVATION_URL: {"elevation": [elevation]},
+    }
+    return WeatherService(
+        OpenMeteoProvider(http=_RouteHttp(routes)),
+        log=lambda *_: None,
+    )
 
 
 def test_open_meteo_weather_unknown_location():
-    with patch.object(app, "open_meteo_location", return_value=None):
-        assert app.get_open_meteo_weather("Nowhere") is None
+    service = _open_meteo_service(
+        {"current": {}},
+        geocoding={"results": []},
+    )
+    with patch.object(app, "weather_service", service):
+        assert app.get_weather("Nowhere") is None
 
 
 def test_open_meteo_weather_request_failure():
-    location = {"lat": 30.27, "lon": 78.0, "name": "Dehradun", "country": "India"}
-    with patch.object(app, "open_meteo_location", return_value=location):
-        with patch.object(app.requests, "get", side_effect=app.requests.RequestException("down")):
-            assert app.get_open_meteo_weather("Dehradun") is None
+    service = _open_meteo_service(
+        requests.RequestException("down")
+    )
+    with patch.object(app, "weather_service", service):
+        assert app.get_weather("Dehradun") is None
 
 
 def test_open_meteo_weather_empty_current():
-    location = {"lat": 30.27, "lon": 78.0, "name": "Dehradun", "country": "India"}
-    with patch.object(app, "open_meteo_location", return_value=location):
-        with patch.object(app.requests, "get", return_value=_json_response({"current": {}})):
-            assert app.get_open_meteo_weather("Dehradun") is None
+    service = _open_meteo_service({"current": {}})
+    with patch.object(app, "weather_service", service):
+        assert app.get_weather("Dehradun") is None
 
 
 def test_open_meteo_weather_parses_response():
-    location = {"lat": 30.27, "lon": 78.0, "name": "Dehradun", "country": "India"}
     payload = {
         "current": {
             "temperature_2m": 21.26,
@@ -255,10 +315,12 @@ def test_open_meteo_weather_parses_response():
             "relative_humidity_2m": [75.04],
         },
     }
-    with patch.object(app, "open_meteo_location", return_value=location):
-        with patch.object(app, "get_elevation", return_value=640):
-            with patch.object(app.requests, "get", return_value=_json_response(payload)):
-                result = app.get_open_meteo_weather("Dehradun")
+
+    with patch.object(
+        app, "weather_service", _open_meteo_service(payload)
+    ):
+        result = app.get_weather("Dehradun")
+
     assert result["precip"] == 12.3
     assert result["temp"] == 21.3
     assert result["humidity"] == 80.0
@@ -274,23 +336,65 @@ def test_open_meteo_weather_parses_response():
 
 
 def test_open_meteo_weather_unknown_condition_code():
-    location = {"lat": 30.27, "lon": 78.0, "name": "Dehradun", "country": "India"}
-    payload = {"current": {"weather_code": 7}, "hourly": {}}
-    with patch.object(app, "open_meteo_location", return_value=location):
-        with patch.object(app, "get_elevation", return_value=0):
-            with patch.object(app.requests, "get", return_value=_json_response(payload)):
-                result = app.get_open_meteo_weather("Dehradun")
+    payload = {
+        "current": {"weather_code": 7},
+        "hourly": {},
+    }
+
+    with patch.object(
+        app,
+        "weather_service",
+        _open_meteo_service(payload, elevation=0),
+    ):
+        result = app.get_weather("Dehradun")
+
     assert result["condition"] == "Unknown"
 
 
-def test_get_weather_falls_back_without_api_key():
+def test_get_weather_delegates_to_weather_service():
     sentinel = {"name": "Dehradun", "consensus": False}
-    with patch.object(app, "has_weatherapi_key", return_value=False):
-        with patch.object(app, "get_open_meteo_weather", return_value=sentinel) as fallback:
-            assert app.get_weather("Dehradun") is sentinel
-    fallback.assert_called_once_with("Dehradun")
+    service = MagicMock()
+    service.current_weather.return_value = sentinel
 
-    
+    with patch.object(app, "weather_service", service):
+        assert app.get_weather("Dehradun") is sentinel
+
+    service.current_weather.assert_called_once_with("Dehradun")
+
+
+def test_get_weather_preserves_unavailable_result():
+    with patch.object(
+        app.weather_service,
+        "current_weather",
+        return_value=None,
+    ):
+        assert app.get_weather("Nowhere") is None
+
+
+def test_get_forecast_delegates_to_service():
+    sentinel = [
+        {"time": "12:00", "precip": 1.2, "humidity": 90}
+    ]
+
+    with patch.object(
+        app.weather_service,
+        "forecast",
+        return_value=sentinel,
+    ) as forecast:
+        assert app.get_forecast("Dehradun") is sentinel
+
+    forecast.assert_called_once_with("Dehradun")
+
+
+def test_get_forecast_preserves_empty_result():
+    with patch.object(
+        app.weather_service,
+        "forecast",
+        return_value=[],
+    ):
+        assert app.get_forecast("Nowhere") == []
+
+
 
 def test_send_alert_without_recipients():
     with patch.object(app.smtplib, "SMTP") as smtp:
@@ -338,4 +442,264 @@ def test_send_sms_alert_failure():
         result = app.send_sms_alert("Flood warning", "+8801000000000")
     assert result == (False, "bad credentials")
 
+
+def test_send_alert_trims_valid_recipients_before_smtp():
+    server = MagicMock()
+    with patch.object(app, "SENDER_EMAIL", "alerts@example.com"):
+        with patch.object(app, "SENDER_PASS", "secret"):
+            with patch.object(app.smtplib, "SMTP", return_value=server) as smtp:
+                result = app.send_alert("Advisory", "Body", ["  a@example.com  "])
+    assert result == (True, "Sent to 1 recipient(s)")
+    smtp.assert_called_once_with("smtp.gmail.com", 587)
+    sent_msg = server.send_message.call_args.args[0]
+    assert sent_msg["To"] == "a@example.com"
+
+
+def test_send_alert_rejects_invalid_or_whitespace_without_calling_smtp():
+    for bad_recipients in [["   "], ["bad-email"], ["ok@example.com", "bad-email"], ["a@b\r\nBcc:c@d.com"]]:
+        with patch.object(app.smtplib, "SMTP") as smtp:
+            ok, message = app.send_alert("Advisory", "Body", bad_recipients)
+        assert ok is False
+        assert message
+        smtp.assert_not_called()
+
+
+def test_send_sms_alert_trims_valid_international_number():
+    client = MagicMock()
+    with patch.object(app, "TWILIO_SID", "sid123"):
+        with patch.object(app, "TWILIO_AUTH", "auth123"):
+            with patch.object(app, "TWILIO_PHONE", "+10000000000"):
+                with patch.object(app, "Client", return_value=client) as client_class:
+                    result = app.send_sms_alert("Flood warning", "  +919876543210  ")
+    assert result == (True, "SMS Sent")
+    client_class.assert_called_once_with("sid123", "auth123")
+    client.messages.create.assert_called_once_with(
+        body="Flood warning", from_="+10000000000", to="+919876543210"
+    )
+
+
+def test_send_sms_alert_rejects_empty_and_malformed_without_calling_twilio():
+    for bad_number in [None, "", "   ", "9876543210", "+0123456789", "+123", "+1 415 555 2671"]:
+        with patch.object(app, "Client") as client_class:
+            ok, message = app.send_sms_alert("Flood warning", bad_number)
+        assert ok is False
+        assert message
+        client_class.assert_not_called()
+
+
+def test_render_manual_advisory_send_blocks_invalid_recipients_with_field_errors():
+    from src.prediction.advisory_cooldown import AdvisoryCooldownService, InMemoryCooldownStore
+    from datetime import timedelta
+
+    service = AdvisoryCooldownService(InMemoryCooldownStore(), timedelta(minutes=30))
+    errors = []
+    with patch.object(app, "get_advisory_cooldown_service", return_value=service):
+        with patch.object(app.st, "button", return_value=True):
+            with patch.object(app.st, "error", side_effect=errors.append):
+                with patch.object(app.smtplib, "SMTP") as smtp:
+                    with patch.object(app, "Client") as client_class:
+                        app.render_manual_advisory_send(
+                            entry_key="test_invalid",
+                            button_label="Send",
+                            subject="Subj",
+                            body="Body",
+                            location="Dehradun",
+                            severity="HIGH",
+                            email_recipients=["invalid-email"],
+                            sms_to="9876543210",
+                        )
+    smtp.assert_not_called()
+    client_class.assert_not_called()
+    assert len(errors) == 2
+    assert errors[0].startswith("Email:")
+    assert errors[1].startswith("SMS:")
+
+
+def test_build_spatial_map_no_fake_heatmap_for_lone_point():
+    from src.prediction.spatial_layer import (
+        ModelScorePoint,
+        ProviderObservationPoint,
+        build_spatial_layer_state,
+    )
+
+    folium_plugins.HeatMap.reset_mock()
+    obs = ProviderObservationPoint(
+        latitude=30.7346,
+        longitude=79.0669,
+        location_name="Kedarnath, Uttarakhand",
+        provider="Open-Meteo",
+        precipitation_mm=180.0,
+        temperature_c=10.0,
+        humidity_pct=98.0,
+        pressure_hpa=995.0,
+        elevation_m=3583.0,
+    )
+    score = ModelScorePoint(
+        latitude=30.7346,
+        longitude=79.0669,
+        location_name="Kedarnath, Uttarakhand",
+        risk_score=92.0,
+        risk_band="SEVERE",
+    )
+    state = build_spatial_layer_state(selected_observation=obs, model_score=score)
+    app.build_spatial_map(state, show_events=False)
+    folium_plugins.HeatMap.assert_not_called()
+
+
+def test_build_spatial_map_renders_heatmap_only_with_valid_overlay():
+    from src.prediction.spatial_layer import (
+        ModelScorePoint,
+        ProviderObservationPoint,
+        build_spatial_layer_state,
+    )
+
+    folium_plugins.HeatMap.reset_mock()
+    obs = ProviderObservationPoint(
+        latitude=30.05,
+        longitude=79.05,
+        location_name="Chamoli",
+        provider="Open-Meteo",
+        precipitation_mm=20.0,
+        temperature_c=15.0,
+        humidity_pct=85.0,
+        pressure_hpa=1004.0,
+        elevation_m=1500.0,
+    )
+    score = ModelScorePoint(
+        latitude=30.05,
+        longitude=79.05,
+        location_name="Chamoli",
+        risk_score=55.0,
+        risk_band="MODERATE",
+    )
+    grid = [
+        {
+            "lat": lat,
+            "lon": lon,
+            "value": val,
+            "unit": "mm/hr",
+            "timestamp": "2026-12-07T10:00:00Z",
+            "source": "GPM IMERG",
+            "spatial_resolution": "0.1 deg",
+            "record_kind": "grid_observation",
+        }
+        for lat, lon, val in [
+            (30.0, 79.0, 10.0),
+            (30.0, 79.1, 15.0),
+            (30.1, 79.0, 20.0),
+            (30.1, 79.1, 25.0),
+        ]
+    ]
+    state = build_spatial_layer_state(
+        selected_observation=obs,
+        model_score=score,
+        raw_grid_records=grid,
+    )
+    app.build_spatial_map(state, show_events=False)
+    folium_plugins.HeatMap.assert_called_once()
+
+
+def test_build_spatial_map_historical_markers_toggle():
+    from src.prediction.spatial_layer import (
+        HistoricalEventPoint,
+        ModelScorePoint,
+        ProviderObservationPoint,
+        build_spatial_layer_state,
+    )
+
+    obs = ProviderObservationPoint(
+        latitude=30.7346,
+        longitude=79.0669,
+        location_name="Kedarnath, Uttarakhand",
+        provider="Open-Meteo",
+        precipitation_mm=180.0,
+        temperature_c=10.0,
+        humidity_pct=98.0,
+        pressure_hpa=995.0,
+        elevation_m=3583.0,
+    )
+    score = ModelScorePoint(
+        latitude=30.7346,
+        longitude=79.0669,
+        location_name="Kedarnath, Uttarakhand",
+        risk_score=92.0,
+        risk_band="SEVERE",
+    )
+    hist = [
+        HistoricalEventPoint(latitude=30.70, longitude=79.05, date="2013-06-16", precipitation_mm=180.0),
+        HistoricalEventPoint(latitude=30.75, longitude=79.10, date="2013-06-17", precipitation_mm=160.0),
+    ]
+    state = build_spatial_layer_state(
+        selected_observation=obs,
+        model_score=score,
+        historical_events=hist,
+    )
+
+    folium.CircleMarker.reset_mock()
+    folium_plugins.HeatMap.reset_mock()
+    app.build_spatial_map(state, show_events=False)
+    assert folium.CircleMarker.call_count == 1
+    folium_plugins.HeatMap.assert_not_called()
+
+    folium.CircleMarker.reset_mock()
+    folium_plugins.HeatMap.reset_mock()
+    app.build_spatial_map(state, show_events=True)
+    assert folium.CircleMarker.call_count == 3
+    folium_plugins.HeatMap.assert_not_called()
+
+
+def test_build_spatial_map_cell_bounds_uses_rectangles_without_heatmap():
+    from src.prediction.spatial_layer import (
+        CellBounds,
+        ModelScorePoint,
+        ProviderObservationPoint,
+        SpatialRecord,
+        build_spatial_layer_state,
+    )
+
+    obs = ProviderObservationPoint(
+        latitude=30.10,
+        longitude=79.10,
+        location_name="Chamoli",
+        provider="Open-Meteo",
+        precipitation_mm=25.0,
+        temperature_c=14.0,
+        humidity_pct=88.0,
+        pressure_hpa=1002.0,
+        elevation_m=1600.0,
+    )
+    score = ModelScorePoint(
+        latitude=30.10,
+        longitude=79.10,
+        location_name="Chamoli",
+        risk_score=60.0,
+        risk_band="MODERATE",
+    )
+    cells = [
+        SpatialRecord(
+            geometry=CellBounds(south=s, west=w, north=n, east=e),
+            value=val,
+            unit="0-100 risk index",
+            timestamp="2026-12-07T10:00:00Z",
+            source="Independent Gridded Forecast",
+            spatial_resolution="0.1 deg",
+            record_kind="grid_prediction",
+        )
+        for s, w, n, e, val in [
+            (30.0, 79.0, 30.1, 79.1, 40.0),
+            (30.0, 79.1, 30.1, 79.2, 55.0),
+            (30.1, 79.0, 30.2, 79.1, 70.0),
+            (30.1, 79.1, 30.2, 79.2, 85.0),
+        ]
+    ]
+    state = build_spatial_layer_state(
+        selected_observation=obs,
+        model_score=score,
+        raw_grid_records=cells,
+    )
+    folium.Rectangle.reset_mock()
+    folium_plugins.HeatMap.reset_mock()
+    app.build_spatial_map(state, show_events=False)
+    assert folium.Rectangle.call_count == 4
+    folium_plugins.HeatMap.assert_not_called()
     

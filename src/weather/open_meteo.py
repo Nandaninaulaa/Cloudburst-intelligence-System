@@ -9,6 +9,7 @@ from typing import List, Optional
 
 import requests
 
+from .coordinates import InvalidCoordinatesError, parse_coordinate_query, validate_coordinates
 from .errors import LocationNotFoundError, ProviderResponseError
 from .http import get_json, optional_number, require_number, status_below_400, status_is_200
 from .models import ConsensusSample, CurrentObservation, HourlyForecast, Location
@@ -35,16 +36,17 @@ TREND_FIELDS = "surface_pressure,relative_humidity_2m"
 
 
 def parse_coordinates(query: str) -> Optional[Location]:
-    """Returns a Location for a ``"lat,lon"`` query, or None for a place name.
+    """Returns a Location for a valid ``"lat,lon"`` query, or None for a place name.
 
-    Behavior is unchanged from the original app helper: values are not range
-    checked here (coordinate validation is tracked separately in issue #8).
+    Raises InvalidCoordinatesError for blank, malformed, partial, non-finite
+    or out-of-range coordinate input (issue #8), so it is never sent to a
+    geocoding or weather endpoint.
     """
-    try:
-        lat, lon = (float(value.strip()) for value in query.split(",", maxsplit=1))
-    except (ValueError, AttributeError):
+    coordinates = parse_coordinate_query(query)
+    if coordinates is None:
         return None
-    return Location(latitude=lat, longitude=lon, name=query, country="")
+    latitude, longitude = coordinates
+    return Location(latitude=latitude, longitude=longitude, name=query, country="")
 
 
 def _first(values) -> Optional[float]:
@@ -74,20 +76,33 @@ class OpenMeteoProvider:
             self.timeout, accept_status=status_below_400,
         )
         results = payload.get("results", [])
+        if not isinstance(results, list):
+            raise ProviderResponseError(PROVIDER, "geocoding results are not a list")
         if not results:
             raise LocationNotFoundError(PROVIDER, "no place matched the location query")
         match = results[0]
+        if not isinstance(match, dict):
+            raise ProviderResponseError(PROVIDER, "geocoding result is not an object")
         try:
+            latitude, longitude = validate_coordinates(
+                require_number(match["latitude"], PROVIDER, "latitude"),
+                require_number(match["longitude"], PROVIDER, "longitude"),
+            )
             return Location(
-                latitude=require_number(match["latitude"], PROVIDER, "latitude"),
-                longitude=require_number(match["longitude"], PROVIDER, "longitude"),
+                latitude=latitude,
+                longitude=longitude,
                 name=match["name"],
                 country=match.get("country", ""),
             )
+        except InvalidCoordinatesError:
+            raise ProviderResponseError(
+                PROVIDER, "geocoding result has invalid coordinates"
+            ) from None
         except (KeyError, TypeError, AttributeError):
             raise ProviderResponseError(PROVIDER, "geocoding result is missing required fields") from None
 
     def current_conditions(self, location: Location) -> CurrentObservation:
+        validate_coordinates(location.latitude, location.longitude)
         payload = get_json(
             self.http, PROVIDER, FORECAST_URL,
             {
@@ -127,6 +142,7 @@ class OpenMeteoProvider:
 
     def consensus_sample(self, latitude, longitude) -> ConsensusSample:
         """Open-Meteo values at a WeatherAPI location, for the consensus blend."""
+        validate_coordinates(latitude, longitude)
         payload = get_json(
             self.http, PROVIDER, FORECAST_URL,
             {
@@ -149,6 +165,7 @@ class OpenMeteoProvider:
         )
 
     def hourly_forecast(self, location: Location) -> List[HourlyForecast]:
+        validate_coordinates(location.latitude, location.longitude)
         payload = get_json(
             self.http, PROVIDER, FORECAST_URL,
             {
@@ -170,6 +187,7 @@ class OpenMeteoProvider:
         ]
 
     def elevation(self, latitude, longitude):
+        validate_coordinates(latitude, longitude)
         payload = get_json(
             self.http, PROVIDER, ELEVATION_URL,
             {"latitude": latitude, "longitude": longitude},

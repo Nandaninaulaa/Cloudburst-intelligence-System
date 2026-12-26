@@ -9,6 +9,7 @@ from typing import List, Optional, Tuple
 
 import requests
 
+from .coordinates import InvalidCoordinatesError, parse_coordinate_query, validate_coordinates
 from .errors import ProviderResponseError, ProviderUnavailableError
 from .http import get_json, require_number, status_is_200
 from .models import CurrentObservation, HourlyForecast, Location
@@ -36,6 +37,7 @@ class WeatherAPIProvider:
         return f"WeatherAPIProvider(timeout={self.timeout})"
 
     def current_conditions(self, query: str) -> CurrentObservation:
+        parse_coordinate_query(query)
         payload = get_json(
             self.http, PROVIDER, CURRENT_URL,
             {"key": self._api_key, "q": query}, self.timeout, accept_status=status_is_200,
@@ -43,9 +45,13 @@ class WeatherAPIProvider:
         try:
             current = payload["current"]
             loc = payload["location"]
+            latitude, longitude = validate_coordinates(
+                require_number(loc["lat"], PROVIDER, "location.lat"),
+                require_number(loc["lon"], PROVIDER, "location.lon"),
+            )
             location = Location(
-                latitude=require_number(loc["lat"], PROVIDER, "location.lat"),
-                longitude=require_number(loc["lon"], PROVIDER, "location.lon"),
+                latitude=latitude,
+                longitude=longitude,
                 name=loc["name"],
                 country=loc["country"],
             )
@@ -66,10 +72,15 @@ class WeatherAPIProvider:
                 uv_index=current.get("uv"),
                 cloud_cover_pct=current.get("cloud"),
             )
+        except InvalidCoordinatesError:
+            raise ProviderResponseError(
+                PROVIDER, "current conditions response has invalid coordinates"
+            ) from None
         except (KeyError, TypeError, AttributeError):
             raise ProviderResponseError(PROVIDER, "current conditions response is missing required fields") from None
 
     def hourly_forecast(self, query: str, days: int = 3) -> List[HourlyForecast]:
+        parse_coordinate_query(query)
         payload = get_json(
             self.http, PROVIDER, FORECAST_URL,
             {"key": self._api_key, "q": query, "days": days}, self.timeout, accept_status=status_is_200,

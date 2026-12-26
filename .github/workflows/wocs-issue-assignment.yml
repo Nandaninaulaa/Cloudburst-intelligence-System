@@ -214,12 +214,56 @@ jobs:
               return;
             }
 
-            await github.rest.issues.addAssignees({
-              owner,
-              repo,
-              issue_number: issueNumber,
-              assignees: [actor],
+            // Re-read immediately before mutation: a maintainer may have
+            // changed the issue while star verification was running.
+            const { data: latest } = await github.rest.issues.get({
+              owner, repo, issue_number: issueNumber,
             });
+            if (latest.state !== "open" || latest.pull_request ||
+                !(latest.labels || []).some(label =>
+                  (typeof label === "string" ? label : label.name).toLowerCase() === "wocs"
+                ) || (latest.assignees || []).length !== 0) {
+              await reply("Assignment refused: this issue is no longer open, eligible and unassigned.");
+              return;
+            }
+
+            try {
+              const { data: updated } = await github.rest.issues.addAssignees({
+                owner, repo, issue_number: issueNumber, assignees: [actor],
+              });
+              const matchesActor = user => user.login.toLowerCase() === actor.toLowerCase();
+              const added = (updated.assignees || []).some(matchesActor);
+              if (!added) {
+                await reply("@" + actor + " GitHub did not assign you. Please contact a maintainer.");
+                return;
+              }
+
+              // Verify persisted state and repository-wide assignment count.
+              const { data: confirmed } = await github.rest.issues.get({
+                owner, repo, issue_number: issueNumber,
+              });
+              const active = await github.paginate(github.rest.issues.listForRepo, {
+                owner, repo, state: "open", assignee: actor, per_page: 100,
+              });
+              if (confirmed.state !== "open" ||
+                  !(confirmed.labels || []).some(label =>
+                    (typeof label === "string" ? label : label.name).toLowerCase() === "wocs"
+                  ) ||
+                  (confirmed.assignees || []).length !== 1 ||
+                  !confirmed.assignees.some(matchesActor) ||
+                  active.some(item => !item.pull_request && item.number !== issueNumber)) {
+                // Roll back only this claimant, never another contributor.
+                await github.rest.issues.removeAssignees({
+                  owner, repo, issue_number: issueNumber, assignees: [actor],
+                });
+                await reply("@" + actor + " Assignment conflict detected. Your new claim was released. Please try again.");
+                return;
+              }
+            } catch (error) {
+              core.setFailed("Assignment could not be confirmed: " + error.message);
+              await reply("@" + actor + " Assignment could not be confirmed. Check the issue assignees before retrying or contact a maintainer.");
+              return;
+            }
 
             await reply(
               "🎉 " + (isRepoOwner ? "Owner assignment confirmed, @" : "Welcome aboard, @") +

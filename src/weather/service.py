@@ -20,6 +20,7 @@ from typing import Callable, Dict, List, Optional
 
 import requests
 
+from .coordinates import InvalidCoordinatesError, parse_coordinate_query, validate_coordinates
 from .errors import LocationNotFoundError, WeatherProviderError
 from .models import ConsensusSample, CurrentObservation, HourlyForecast
 from .open_meteo import OpenMeteoProvider
@@ -133,6 +134,11 @@ class WeatherService:
     def elevation(self, latitude, longitude):
         """Elevation in metres, or 0 when the lookup fails (optional enrichment)."""
         try:
+            validate_coordinates(latitude, longitude)
+        except InvalidCoordinatesError as error:
+            self.log(f"Elevation lookup skipped: {error}")
+            return 0
+        try:
             return self.open_meteo.elevation(latitude, longitude)
         except WeatherProviderError as error:
             self.log(f"Elevation lookup failed: {error}")
@@ -145,7 +151,14 @@ class WeatherService:
         Open-Meteo is used as a fallback and the returned dict carries
         ``source="Open-Meteo (fallback)"`` so the dashboard can show a
         degraded-state indicator.  Neither provider succeeding returns None.
+        Invalid coordinate input is rejected here, before either provider
+        is called, so it never reaches WeatherAPI or geocoding (issue #8).
         """
+        try:
+            parse_coordinate_query(query)
+        except InvalidCoordinatesError as error:
+            self.log(str(error))
+            return None
         if self.weatherapi is None:
             return self._open_meteo_current(query)
         return self._weatherapi_current(query)
@@ -155,7 +168,13 @@ class WeatherService:
 
         When WeatherAPI is configured but raises a WeatherProviderError,
         Open-Meteo is used as the fallback source for forecast data.
+        Invalid coordinate input returns [] without any provider call.
         """
+        try:
+            parse_coordinate_query(query)
+        except InvalidCoordinatesError as error:
+            self.log(str(error))
+            return []
         try:
             if self.weatherapi is not None:
                 hours = self.weatherapi.hourly_forecast(query)
@@ -213,7 +232,7 @@ class WeatherService:
         consensus = False
         try:
             sample = self.open_meteo.consensus_sample(location.latitude, location.longitude)
-        except WeatherProviderError as error:
+        except (WeatherProviderError, InvalidCoordinatesError) as error:
             self.log(f"Open-Meteo consensus failed (continuing with WeatherAPI only): {error}")
         else:
             blended = apply_consensus(observation, sample)

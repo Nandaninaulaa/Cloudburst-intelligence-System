@@ -18,7 +18,12 @@ from src.prediction.feature_contract import (
     tabular_features,
     tabular_features_from_weather,
 )
-from src.weather import build_weather_service
+from src.weather import (
+    InvalidCoordinatesError,
+    build_weather_service,
+    parse_coordinate_query,
+    validate_coordinates,
+)
 from src.prediction.advisory_cooldown import (
     DEFAULT_COOLDOWN_MINUTES,
     AdvisoryCooldownService,
@@ -369,6 +374,11 @@ def predict_for_watchlist(name, lat, lon, now_dt):
     """Compute the hybrid cloudburst risk score for any (lat, lon) coordinate.
     Uses the same ensemble logic as the main prediction pipeline.
     Designed to work for single predictions, watchlist, and future heatmap use."""
+    try:
+        lat, lon = validate_coordinates(lat, lon)
+    except InvalidCoordinatesError as error:
+        st.warning(f"Skipped watchlist location {name}: {error}")
+        return None
     query = f"{lat},{lon}"
     wx = get_weather(query)
     if wx is None:
@@ -856,20 +866,27 @@ with st.sidebar:
                             label_visibility="collapsed", key="wl_name_input")
     wl_col1, wl_col2 = st.columns(2)
     with wl_col1:
-        wl_lat = st.number_input("Latitude",  value=30.7352, format="%.4f",
+        wl_lat = st.number_input("Latitude",  value=30.7352, min_value=-90.0,
+                                 max_value=90.0, format="%.4f",
                                  label_visibility="visible", key="wl_lat_input")
     with wl_col2:
-        wl_lon = st.number_input("Longitude", value=79.0669, format="%.4f",
+        wl_lon = st.number_input("Longitude", value=79.0669, min_value=-180.0,
+                                 max_value=180.0, format="%.4f",
                                  label_visibility="visible", key="wl_lon_input")
 
     if st.button("➕ Add Location", use_container_width=True, key="wl_add_btn"):
         if wl_name.strip():
-            ok = add_watchlist_location(wl_name.strip(), wl_lat, wl_lon)
-            if ok:
-                st.toast(f"✅ Added {wl_name.strip()} to watchlist!", icon="📍")
+            try:
+                wl_lat, wl_lon = validate_coordinates(wl_lat, wl_lon)
+            except InvalidCoordinatesError as error:
+                st.toast(str(error), icon="⚠️")
             else:
-                st.toast(f"'{wl_name.strip()}' already exists.", icon="⚠️")
-            st.rerun()
+                ok = add_watchlist_location(wl_name.strip(), wl_lat, wl_lon)
+                if ok:
+                    st.toast(f"✅ Added {wl_name.strip()} to watchlist!", icon="📍")
+                else:
+                    st.toast(f"'{wl_name.strip()}' already exists.", icon="⚠️")
+                st.rerun()
         else:
             st.toast("Please enter a location name.", icon="⚠️")
 
@@ -952,7 +969,14 @@ now = datetime.now()
 
 if "Live" in mode:
     if not city.strip():
-        st.error("Enter a city name in the sidebar.")
+        st.error("Enter a city name or coordinates as latitude,longitude "
+                 "(for example 30.31,78.03) in the sidebar.")
+        st.stop()
+
+    try:
+        parse_coordinate_query(city)
+    except InvalidCoordinatesError as error:
+        st.error(str(error))
         st.stop()
 
     with st.spinner("Fetching live weather…"):
@@ -960,7 +984,8 @@ if "Live" in mode:
 
     # ✅ IMPORTANT FIX
     if wx is None:
-        st.error("❌ Failed to fetch weather data. Check city name or API key.")
+        st.error("❌ Failed to fetch weather data. Check the city name or "
+                 "coordinates (latitude,longitude), or the API key.")
         st.stop()
         import sys; sys.exit(1)
 

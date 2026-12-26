@@ -4,6 +4,7 @@ See ``docs/weather-providers.md`` for the data contract, units, error types and
 the fallback/consensus rules.
 """
 
+from .coordinates import InvalidCoordinatesError, parse_coordinate_query, validate_coordinates
 from .errors import (
     LocationNotFoundError,
     ProviderResponseError,
@@ -18,9 +19,11 @@ from .service import WeatherService, build_weather_service
 from .weatherapi import WeatherAPIProvider, is_configured_api_key
 
 __all__ = [
-    "ConsensusSample", "CurrentObservation", "HourlyForecast", "Location",
+    "ConsensusSample", "CurrentObservation", "HourlyForecast",
+    "InvalidCoordinatesError", "Location",
     "LocationNotFoundError", "OpenMeteoProvider", "ProviderResponseError",
     "ProviderTimeoutError", "ProviderTransportError", "ProviderUnavailableError",
     "WeatherAPIProvider", "WeatherProviderError", "WeatherService",
-    "build_weather_service", "is_configured_api_key",
+    "build_weather_service", "is_configured_api_key", "parse_coordinate_query",
+    "validate_coordinates",
 ]

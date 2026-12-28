@@ -20,7 +20,13 @@ from typing import Callable, Dict, List, Optional
 
 import requests
 
-from .errors import LocationNotFoundError, WeatherProviderError
+from src.prediction.diagnostics import query_kind, redact_text, span
+
+from .errors import (
+    LocationNotFoundError,
+    ProviderTimeoutError,
+    WeatherProviderError,
+)
 from .models import ConsensusSample, CurrentObservation, HourlyForecast
 from .open_meteo import OpenMeteoProvider
 from .weatherapi import WeatherAPIProvider, is_configured_api_key
@@ -28,6 +34,15 @@ from .weatherapi import WeatherAPIProvider, is_configured_api_key
 PLACEHOLDER = "—"
 
 Log = Callable[[str], None]
+
+
+def _provider_outcome(error: WeatherProviderError) -> str:
+    """Stable diagnostic outcome for a provider failure."""
+    if isinstance(error, LocationNotFoundError):
+        return "not_found"
+    if isinstance(error, ProviderTimeoutError):
+        return "timeout"
+    return "provider_error"
 
 
 def _or_placeholder(value):
@@ -124,7 +139,11 @@ class WeatherService:
                  weatherapi: Optional[WeatherAPIProvider] = None, log: Log = print):
         self.open_meteo = open_meteo
         self.weatherapi = weatherapi
-        self.log = log
+        self._log = log
+
+    def log(self, message: str) -> None:
+        """Write a provider log line after redacting secrets and locations."""
+        self._log(redact_text(str(message)))
 
     @property
     def primary_provider(self) -> str:
@@ -132,11 +151,15 @@ class WeatherService:
 
     def elevation(self, latitude, longitude):
         """Elevation in metres, or 0 when the lookup fails (optional enrichment)."""
-        try:
-            return self.open_meteo.elevation(latitude, longitude)
-        except WeatherProviderError as error:
-            self.log(f"Elevation lookup failed: {error}")
-            return 0
+        with span("weather.elevation", provider="Open-Meteo") as timed:
+            try:
+                value = self.open_meteo.elevation(latitude, longitude)
+            except WeatherProviderError as error:
+                self.log(f"Elevation lookup failed: {error}")
+                timed.fail(_provider_outcome(error), error_type=type(error).__name__)
+                return 0
+            timed.ok()
+            return value
 
     def current_weather(self, query: str) -> Optional[Dict]:
         """Dashboard ``wx`` dict for a city name or ``"lat,lon"``; None on failure.
@@ -146,9 +169,23 @@ class WeatherService:
         ``source="Open-Meteo (fallback)"`` so the dashboard can show a
         degraded-state indicator.  Neither provider succeeding returns None.
         """
-        if self.weatherapi is None:
-            return self._open_meteo_current(query)
-        return self._weatherapi_current(query)
+        with span(
+            "weather.current",
+            provider=self.primary_provider,
+            query_kind=query_kind(query),
+        ) as timed:
+            if self.weatherapi is None:
+                result = self._open_meteo_current(query)
+            else:
+                result = self._weatherapi_current(query)
+            if result is None:
+                timed.fail("unavailable")
+            else:
+                timed.ok(
+                    source=result.get("source"),
+                    consensus=bool(result.get("consensus")),
+                )
+            return result
 
     def forecast(self, query: str) -> List[Dict]:
         """Dashboard forecast rows; an empty list on failure.
@@ -156,35 +193,74 @@ class WeatherService:
         When WeatherAPI is configured but raises a WeatherProviderError,
         Open-Meteo is used as the fallback source for forecast data.
         """
-        try:
-            if self.weatherapi is not None:
-                hours = self.weatherapi.hourly_forecast(query)
-            else:
-                hours = self.open_meteo.hourly_forecast(self.open_meteo.resolve_location(query))
-        except LocationNotFoundError:
-            return []
-        except WeatherProviderError as error:
-            if self.weatherapi is not None:
-                # Primary (WeatherAPI) failed — retry with Open-Meteo
-                self.log(f"Forecast error from primary provider: {error}; retrying with Open-Meteo")
-                try:
-                    hours = self.open_meteo.hourly_forecast(self.open_meteo.resolve_location(query))
-                except (LocationNotFoundError, WeatherProviderError) as fallback_error:
-                    self.log(f"Open-Meteo forecast fallback also failed: {fallback_error}")
-                    return []
-            else:
-                self.log(f"Forecast error: {error}")
+        with span(
+            "weather.forecast",
+            provider=self.primary_provider,
+            query_kind=query_kind(query),
+        ) as timed:
+            try:
+                if self.weatherapi is not None:
+                    hours = self.weatherapi.hourly_forecast(query)
+                else:
+                    hours = self.open_meteo.hourly_forecast(
+                        self.open_meteo.resolve_location(query)
+                    )
+            except LocationNotFoundError:
+                timed.fail("not_found")
                 return []
-        return forecast_to_dashboard(hours)
+            except WeatherProviderError as error:
+                if self.weatherapi is not None:
+                    # Primary (WeatherAPI) failed — retry with Open-Meteo
+                    self.log(
+                        f"Forecast error from primary provider: {error}; "
+                        "retrying with Open-Meteo"
+                    )
+                    try:
+                        hours = self.open_meteo.hourly_forecast(
+                            self.open_meteo.resolve_location(query)
+                        )
+                    except LocationNotFoundError:
+                        timed.fail("not_found", fallback=True)
+                        return []
+                    except WeatherProviderError as fallback_error:
+                        self.log(
+                            "Open-Meteo forecast fallback also failed: "
+                            f"{fallback_error}"
+                        )
+                        timed.fail(
+                            _provider_outcome(fallback_error),
+                            fallback=True,
+                            error_type=type(fallback_error).__name__,
+                        )
+                        return []
+                    timed.ok(fallback=True, source="Open-Meteo (fallback)")
+                    return forecast_to_dashboard(hours)
+                self.log(f"Forecast error: {error}")
+                timed.fail(_provider_outcome(error), error_type=type(error).__name__)
+                return []
+            timed.ok()
+            return forecast_to_dashboard(hours)
 
     def _open_meteo_current(self, query: str, source: str = "Open-Meteo") -> Optional[Dict]:
-        try:
-            observation = self.open_meteo.current_conditions(self.open_meteo.resolve_location(query))
-        except LocationNotFoundError:
-            return None
-        except WeatherProviderError as error:
-            self.log(f"Open-Meteo weather error: {error}")
-            return None
+        with span(
+            "weather.provider",
+            provider="Open-Meteo",
+            operation="current",
+            query_kind=query_kind(query),
+            source=source,
+        ) as timed:
+            try:
+                observation = self.open_meteo.current_conditions(
+                    self.open_meteo.resolve_location(query)
+                )
+            except LocationNotFoundError:
+                timed.fail("not_found")
+                return None
+            except WeatherProviderError as error:
+                self.log(f"Open-Meteo weather error: {error}")
+                timed.fail(_provider_outcome(error), error_type=type(error).__name__)
+                return None
+            timed.ok()
 
         location = observation.location
         pressure_delta = humidity_delta = 0
@@ -202,19 +278,47 @@ class WeatherService:
         )
 
     def _weatherapi_current(self, query: str) -> Optional[Dict]:
-        try:
-            observation = self.weatherapi.current_conditions(query)
-        except WeatherProviderError as error:
-            self.log(f"Primary weather API error: {error}; retrying with Open-Meteo fallback")
-            return self._open_meteo_current(query, source="Open-Meteo (fallback)")
+        with span(
+            "weather.provider",
+            provider="WeatherAPI",
+            operation="current",
+            query_kind=query_kind(query),
+        ) as timed:
+            try:
+                observation = self.weatherapi.current_conditions(query)
+            except WeatherProviderError as error:
+                self.log(
+                    f"Primary weather API error: {error}; "
+                    "retrying with Open-Meteo fallback"
+                )
+                timed.fail(
+                    _provider_outcome(error),
+                    fallback=True,
+                    error_type=type(error).__name__,
+                )
+                return self._open_meteo_current(
+                    query, source="Open-Meteo (fallback)"
+                )
+            timed.ok()
 
         location = observation.location
         pressure_delta = humidity_delta = 0
         consensus = False
         try:
-            sample = self.open_meteo.consensus_sample(location.latitude, location.longitude)
+            with span(
+                "weather.provider",
+                provider="Open-Meteo",
+                operation="consensus",
+            ) as timed:
+                sample = self.open_meteo.consensus_sample(
+                    location.latitude, location.longitude
+                )
+                timed.ok()
         except WeatherProviderError as error:
-            self.log(f"Open-Meteo consensus failed (continuing with WeatherAPI only): {error}")
+            self.log(
+                "Open-Meteo consensus failed (continuing with WeatherAPI only): "
+                f"{error}"
+            )
         else:
             blended = apply_consensus(observation, sample)
             observation = CurrentObservation(**{

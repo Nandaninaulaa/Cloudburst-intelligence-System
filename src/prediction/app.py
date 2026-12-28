@@ -8,6 +8,11 @@ from src.prediction.spatial_layer import (
     SpatialLayerState,
     build_spatial_layer_state,
 )
+from src.prediction.diagnostics import (
+    correlation_scope,
+    observe_call,
+    span as diagnostic_span,
+)
 from src.prediction.feature_contract import (
     TABULAR_V1,
     FeatureContractError,
@@ -354,13 +359,15 @@ def load_historical_cloudbursts():
 @st.cache_data(ttl=300, show_spinner=False)
 def get_weather(city):
     """Current conditions for a city name or "lat,lon"; None if unavailable."""
-    return weather_service.current_weather(city)
+    with correlation_scope():
+        return weather_service.current_weather(city)
 
 
 @st.cache_data(ttl=300, show_spinner=False)
 def get_forecast(city):
     """Hourly forecast rows ({"time", "precip", "humidity"}); [] if unavailable."""
-    return weather_service.forecast(city)
+    with correlation_scope():
+        return weather_service.forecast(city)
 
 # ═══════════════════════════════════════════════════════════
 # REUSABLE PREDICTION ENGINE
@@ -369,6 +376,11 @@ def predict_for_watchlist(name, lat, lon, now_dt):
     """Compute the hybrid cloudburst risk score for any (lat, lon) coordinate.
     Uses the same ensemble logic as the main prediction pipeline.
     Designed to work for single predictions, watchlist, and future heatmap use."""
+    with correlation_scope():
+        return _predict_for_watchlist(name, lat, lon, now_dt)
+
+
+def _predict_for_watchlist(name, lat, lon, now_dt):
     query = f"{lat},{lon}"
     wx = get_weather(query)
     if wx is None:
@@ -388,16 +400,18 @@ def predict_for_watchlist(name, lat, lon, now_dt):
         st.warning(f"Skipped watchlist location {name}: {error}")
         return None
 
-    rf_p = rf_model.predict_proba(X)[0][1] * 100
+    rf_p = observe_call("model.rf", rf_model.predict_proba, X)[0][1] * 100
 
     if xgb_model is not None:
-        xgb_p = xgb_model.predict_proba(X)[0][1] * 100
+        xgb_p = observe_call("model.xgb", xgb_model.predict_proba, X)[0][1] * 100
     else:
         xgb_p = rf_p
 
     if lstm_model is not None and lstm_scaler is not None:
         seq_s = lstm_input(lstm_scaler, seq)
-        lstm_p = lstm_model.predict(seq_s, verbose=0)[0][0] * 100
+        lstm_p = observe_call(
+            "model.lstm", lstm_model.predict, seq_s, verbose=0
+        )[0][0] * 100
     else:
         lstm_p = None
 
@@ -405,7 +419,9 @@ def predict_for_watchlist(name, lat, lon, now_dt):
         # The persisted StackingClassifier was trained on the RF features
         # only.  Passing an LSTM probability adds an unseen column and makes
         # sklearn reject the prediction input.
-        stack_p = stacking_model.predict_proba(X)[0][1] * 100
+        stack_p = observe_call(
+            "model.stacking", stacking_model.predict_proba, X
+        )[0][1] * 100
     else:
         stack_p = None
 
@@ -466,6 +482,11 @@ def predict_for_watchlist(name, lat, lon, now_dt):
 
 def build_spatial_map(layer_state: SpatialLayerState, show_events: bool = False):
     """Build a Folium map from separated spatial layers without synthetic heatmaps."""
+    with diagnostic_span("dashboard.render_map", overlay=layer_state.overlay is not None):
+        return _build_spatial_map(layer_state, show_events=show_events)
+
+
+def _build_spatial_map(layer_state: SpatialLayerState, show_events: bool = False):
     obs = layer_state.selected_observation
     score = layer_state.model_score
     mc = {"SEVERE": "red", "HIGH": "orange", "MODERATE": "gold", "LOW": "green"}[score.risk_band]
@@ -1014,23 +1035,27 @@ except FeatureContractError as _input_error:
 # -------------------------------
 # ML Prediction (Ensemble Engine)
 # -------------------------------
-rf_prob = rf_model.predict_proba(X_rf)[0][1] * 100
+rf_prob = observe_call("model.rf", rf_model.predict_proba, X_rf)[0][1] * 100
 lstm_raw_prob = None
 
 if xgb_model is not None:
-    xgb_prob = xgb_model.predict_proba(X_rf)[0][1] * 100
+    xgb_prob = observe_call("model.xgb", xgb_model.predict_proba, X_rf)[0][1] * 100
 else:
     xgb_prob = rf_prob
 
 if lstm_model is not None and lstm_scaler is not None:
     # Prepare data for LSTM: shape (1, 4, 1) in temporal order
     lstm_3d = lstm_input(lstm_scaler, rain_seq)
-    lstm_raw_prob = lstm_model.predict(lstm_3d, verbose=0)[0][0] * 100
+    lstm_raw_prob = observe_call(
+        "model.lstm", lstm_model.predict, lstm_3d, verbose=0
+    )[0][0] * 100
 
 if stacking_model is not None:
     import time
     t0 = time.time()
-    stacking_prob = stacking_model.predict_proba(X_rf)[0][1] * 100
+    stacking_prob = observe_call(
+        "model.stacking", stacking_model.predict_proba, X_rf
+    )[0][1] * 100
     latency_ms = (time.time() - t0) * 1000
     try:
         import os
@@ -1088,11 +1113,17 @@ if is_live and forecast and stacking_model is not None:
 
         if lstm_model is not None and lstm_scaler is not None:
             f_lstm_3d = lstm_input(lstm_scaler, f_seq)
-            f_lstm_prob = lstm_model.predict(f_lstm_3d, verbose=0)[0][0]
+            f_lstm_prob = observe_call(
+                "model.lstm", lstm_model.predict, f_lstm_3d, verbose=0
+            )[0][0]
         else:
-            f_lstm_prob = rf_model.predict_proba(future_X)[0][1]
+            f_lstm_prob = observe_call(
+                "model.rf", rf_model.predict_proba, future_X
+            )[0][1]
 
-        f_prob = stacking_model.predict_proba(future_X)[0][1] * 100
+        f_prob = observe_call(
+            "model.stacking", stacking_model.predict_proba, future_X
+        )[0][1] * 100
         if f_prob > 75:
             lead_time_hours = i + 1
             break

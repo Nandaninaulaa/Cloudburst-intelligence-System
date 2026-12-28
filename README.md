@@ -104,12 +104,16 @@ python -m pytest -q
 
 The tests cover the strict risk-band boundaries, invalid score inputs, shared agent thresholds, and advisory-only agent outputs.
 
+Optional local diagnostics (disabled by default) are documented in [docs/diagnostics.md](docs/diagnostics.md).
+
 ## Project structure
 
 ~~~text
 .
+├── docs/diagnostics.md
 ├── docs/model-validation.md
 ├── model/                 # Saved model artifacts and historical metric JSON
+├── scripts/benchmark_diagnostics.py
 ├── scripts/evaluate_temporal.py
 ├── src/
 │   ├── prediction/        # Streamlit app, agents, shared risk bands

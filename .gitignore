@@ -28,3 +28,6 @@ data/advisory_cooldown.sqlite3
 
 # Offline sensitivity experiment outputs (generated, not versioned)
 /artifacts/model_stress*/
+
+# Local diagnostic exports
+*.diagnostics.json

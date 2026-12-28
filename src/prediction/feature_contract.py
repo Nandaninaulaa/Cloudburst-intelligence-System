@@ -30,6 +30,8 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
+from src.prediction.diagnostics import span
+
 
 class FeatureContractError(ValueError):
     """Model input or a saved model does not match a feature contract."""
@@ -387,28 +389,38 @@ def tabular_features(
     humidity_delta_pct,
 ) -> pd.DataFrame:
     """One validated TABULAR_V1 row. ``rain_lags_mm`` is ``(lag1, lag2, lag3)``."""
-    if len(rain_lags_mm) != 3:
-        raise FeatureContractError(TABULAR_V1.contract_id,
-                                   [f"expected 3 rainfall lags (lag1, lag2, lag3), got {len(rain_lags_mm)}"])
-    lag1, lag2, lag3 = rain_lags_mm
-    return TABULAR_V1.build_frame({
-        "Latitude": latitude,
-        "Longitude": longitude,
-        "precip_hour": precip_mm,
-        "year": when.year,
-        "month": when.month,
-        "day": when.day,
-        "hour": when.hour,
-        "rain_lag1": lag1,
-        "rain_lag2": lag2,
-        "rain_lag3": lag3,
-        "humidity": humidity_pct,
-        "pressure": pressure_hpa,
-        "wind": wind_ms,
-        "temp": temp_c,
-        "pressure_delta": pressure_delta_hpa,
-        "humidity_delta": humidity_delta_pct,
-    })
+    with span("features.tabular", contract=TABULAR_V1.contract_id) as timed:
+        if len(rain_lags_mm) != 3:
+            timed.fail("contract_error")
+            raise FeatureContractError(
+                TABULAR_V1.contract_id,
+                [f"expected 3 rainfall lags (lag1, lag2, lag3), got {len(rain_lags_mm)}"],
+            )
+        lag1, lag2, lag3 = rain_lags_mm
+        try:
+            frame = TABULAR_V1.build_frame({
+                "Latitude": latitude,
+                "Longitude": longitude,
+                "precip_hour": precip_mm,
+                "year": when.year,
+                "month": when.month,
+                "day": when.day,
+                "hour": when.hour,
+                "rain_lag1": lag1,
+                "rain_lag2": lag2,
+                "rain_lag3": lag3,
+                "humidity": humidity_pct,
+                "pressure": pressure_hpa,
+                "wind": wind_ms,
+                "temp": temp_c,
+                "pressure_delta": pressure_delta_hpa,
+                "humidity_delta": humidity_delta_pct,
+            })
+        except FeatureContractError:
+            timed.fail("contract_error")
+            raise
+        timed.ok()
+        return frame
 
 
 def tabular_features_from_weather(
@@ -443,14 +455,29 @@ def tabular_features_from_weather(
 
 def rainfall_sequence(current, lag1, lag2, lag3) -> np.ndarray:
     """One validated RAINFALL_SEQUENCE_V1 row ``[[lag3, lag2, lag1, current]]``."""
-    return RAINFALL_SEQUENCE_V1.build_sequence({
-        "rain_lag3": lag3, "rain_lag2": lag2, "rain_lag1": lag1, "precip_hour": current,
-    })
+    with span("features.rainfall_sequence", contract=RAINFALL_SEQUENCE_V1.contract_id) as timed:
+        try:
+            sequence = RAINFALL_SEQUENCE_V1.build_sequence({
+                "rain_lag3": lag3, "rain_lag2": lag2, "rain_lag1": lag1,
+                "precip_hour": current,
+            })
+        except FeatureContractError:
+            timed.fail("contract_error")
+            raise
+        timed.ok()
+        return sequence
 
 
 def lstm_input(scaler: Any, sequence: Any) -> np.ndarray:
     """Scaled LSTM input of shape ``(n, 4, 1)``."""
-    return RAINFALL_SEQUENCE_V1.scale(scaler, sequence)
+    with span("features.lstm_input", contract=RAINFALL_SEQUENCE_V1.contract_id) as timed:
+        try:
+            scaled = RAINFALL_SEQUENCE_V1.scale(scaler, sequence)
+        except FeatureContractError:
+            timed.fail("contract_error")
+            raise
+        timed.ok()
+        return scaled
 
 
 # ---------------------------------------------------------------------------

@@ -32,3 +32,5 @@ data/*.sqlite
 data/*.sqlite3
 data/*.sqlite3-wal
 data/*.sqlite3-shm
+# Offline sensitivity experiment outputs (generated, not versioned)
+/artifacts/model_stress*/
